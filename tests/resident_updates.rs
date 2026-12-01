@@ -224,12 +224,10 @@ fn service_snapshots_start_without_a_scan_and_refresh_while_hidden() {
     json(&service.join("changes.json"), &delta);
     send(query, WM_SETTEXT, 0, wide("delta-only").as_ptr() as isize);
     until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 1 && first_name(list) == "delta-only.txt");
-    // Keep the query in place across a browser-style rename. Start timing
-    // just after a reader poll so a long periodic timer cannot pass by luck.
+    // Keep the query in place across a browser-style rename.
     send(window, WM_APP + 3, 0, 0);
     send(query, WM_SETTEXT, 0, wide("report.pdf").as_ptr() as isize);
     until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 0);
-    send(window, WM_TIMER, 7, 0);
     let mut completed = delta.clone();
     completed.revision += 1;
     completed.changes.extend([
@@ -252,6 +250,28 @@ fn service_snapshots_start_without_a_scan_and_refresh_while_hidden() {
     json(&service.join("changes.json"), &completed);
     until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 1 && first_name(list) == "report.pdf");
     assert!(started.elapsed() < Duration::from_secs(1));
+    // Empty queries otherwise use a two-second fallback poll. Two successive
+    // atomic publications must each reach the visible list without user input.
+    send(query, WM_SETTEXT, 0, wide("").as_ptr() as isize);
+    until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 3);
+    for i in 1..=2 {
+        let name = format!("publish-{i}.txt");
+        completed.revision += 1;
+        completed.changes.push(quickfind::resident_delta::Change {
+            path: root.join(&name).to_string_lossy().into_owned(),
+            entry: Some(Entry {
+                name: name.clone(),
+                modified: Some(2_000_000_000 + i as i64),
+                ..delta.changes[1].entry.clone().unwrap()
+            }),
+        });
+        let temp = service.join("changes.tmp");
+        json(&temp, &completed);
+        let started = Instant::now();
+        std::fs::rename(temp, service.join("changes.json")).unwrap();
+        until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 3 + i && first_name(list) == name);
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
     assert_eq!(
         std::fs::metadata(service.join("snapshot-2.bin"))
             .unwrap()

@@ -43,6 +43,46 @@ pub(crate) struct Record(pub(crate) [u32; 7]);
 const NO_TIME: u32 = u32::MAX;
 const WIDE_TIME: u32 = u32::MAX - 1;
 const NO_NODE: u32 = u32::MAX;
+pub(crate) const NAME_BLOCK_BYTES: usize = 16 * 1024;
+
+/// Row IDs grouped by their original parent on an immutable snapshot. Prefix
+/// offsets keep the storage at one u32 per row and one per folder.
+#[derive(Clone, Debug)]
+struct FolderRows {
+    starts: Vec<u32>,
+    rows: Vec<u32>,
+}
+impl FolderRows {
+    fn new(records: &[Record], folders: usize) -> Self {
+        let mut starts = vec![0u32; folders + 1];
+        for record in records {
+            if let Some(count) = starts[..folders].get_mut(record.0[1] as usize) {
+                *count += 1;
+            }
+        }
+        let mut total = 0;
+        for offset in &mut starts {
+            total += *offset;
+            *offset = total;
+        }
+        let mut rows = vec![0; total as usize];
+        // Fill backwards so each end offset becomes a start offset in place.
+        for (row, record) in records.iter().enumerate().rev() {
+            if let Some(offset) = starts[..folders].get_mut(record.0[1] as usize) {
+                *offset -= 1;
+                rows[*offset as usize] = row as u32;
+            }
+        }
+        Self { starts, rows }
+    }
+    fn get(&self, parent: u32) -> &[u32] {
+        let i = parent as usize;
+        match self.starts.get(i..i + 2) {
+            Some([start, end]) => &self.rows[*start as usize..*end as usize],
+            _ => &[], // Folder added after this immutable base was built.
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct EntryStore {
@@ -55,8 +95,48 @@ pub struct EntryStore {
     patches: BTreeMap<usize, Entry>,
     shared_len: usize,
     folder_rows: OnceLock<(u32, Vec<u32>)>,
+    rows_by_folder: OnceLock<FolderRows>,
+    pub(crate) name_blocks: OnceLock<Vec<usize>>,
+    pub(crate) names_have_separators: OnceLock<bool>,
 }
 impl EntryStore {
+    /// Compact records for dense scans and the sparse row replacements in this view.
+    pub(crate) fn compact_base(&self) -> (&Self, Option<&BTreeMap<usize, Entry>>) {
+        (
+            self.base.as_deref().unwrap_or(self),
+            (!self.patches.is_empty()).then_some(&self.patches),
+        )
+    }
+    /// Independent search blocks start on length prefixes, so matches can
+    /// never be lost when different workers scan adjacent pieces of the pool.
+    pub(crate) fn name_blocks(&self) -> &[usize] {
+        self.name_blocks.get_or_init(|| {
+            let mut blocks = vec![0];
+            let mut offset = 0;
+            let mut block_start = 0;
+            while offset < self.names.len() {
+                offset += 4 + self.name(offset as u32).len();
+                if offset - block_start >= NAME_BLOCK_BYTES || offset == self.names.len() {
+                    blocks.push(offset);
+                    block_start = offset;
+                }
+            }
+            blocks
+        })
+    }
+    pub(crate) fn names_have_separators(&self) -> bool {
+        *self.names_have_separators.get_or_init(|| {
+            let mut offset = 0;
+            while offset < self.names.len() {
+                let name = self.name(offset as u32);
+                if memchr::memchr2(b'/', b'\\', name.as_bytes()).is_some() {
+                    return true;
+                }
+                offset += 4 + name.len();
+            }
+            false
+        })
+    }
     pub fn len(&self) -> usize {
         if self.base.is_some() {
             self.shared_len
@@ -69,6 +149,17 @@ impl EntryStore {
     }
     pub fn get(&self, row: usize) -> Option<EntryView<'_>> {
         (row < self.len()).then(|| self.entry(row))
+    }
+    pub(crate) fn name_parent_kind(&self, row: usize) -> (&str, u32, bool) {
+        if let Some(base) = &self.base {
+            assert!(row < self.shared_len);
+            if let Some(entry) = self.patches.get(&row) {
+                return (&entry.name, entry.parent, entry.is_dir);
+            }
+            return base.name_parent_kind(row);
+        }
+        let r = &self.records[row].0;
+        (self.name(r[0]), r[1], r[6] & 1 != 0)
     }
     pub fn entry(&self, row: usize) -> EntryView<'_> {
         if let Some(base) = &self.base {
@@ -136,6 +227,9 @@ impl EntryStore {
             return;
         }
         let name = self.intern_name(entry.name);
+        self.push_record(entry, name);
+    }
+    fn push_record(&mut self, entry: EntryView<'_>, name: u32) {
         let row = self.len();
         let created = self.encode_time(row, false, entry.created);
         let modified = self.encode_time(row, true, entry.modified);
@@ -152,6 +246,83 @@ impl EntryStore {
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = EntryView<'_>> + '_ {
         (0..self.len()).map(|row| self.entry(row))
+    }
+    /// File change batches usually affect only a few parents. Reuse the base
+    /// lookup across publications and visit moved, appended or modified rows
+    /// in the overlay separately.
+    pub(crate) fn visit_folder_rows<T>(
+        &self,
+        folder_count: usize,
+        affected: &HashMap<u32, T>,
+        mut visit: impl FnMut(usize, EntryView<'_>, &T),
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        let Some(base) = &self.base else {
+            for (row, record) in self.records.iter().enumerate() {
+                if let Some(values) = affected.get(&record.0[1]) {
+                    visit(row, self.entry(row), values);
+                }
+            }
+            return;
+        };
+        let by_folder = base
+            .rows_by_folder
+            .get_or_init(|| FolderRows::new(&base.records, folder_count));
+        for (&parent, values) in affected {
+            for &id in by_folder.get(parent) {
+                let row = id as usize;
+                if row < self.shared_len && !self.patches.contains_key(&row) {
+                    visit(row, base.entry(row), values);
+                }
+            }
+        }
+        for (&row, entry) in &self.patches {
+            if let Some(values) = affected.get(&entry.parent) {
+                visit(row, self.entry(row), values);
+            }
+        }
+    }
+    pub(crate) fn matching_rows_in_folders<T>(
+        &self,
+        folder_count: usize,
+        affected: &HashMap<u32, T>,
+        mut matches: impl FnMut(EntryView<'_>, &T) -> bool,
+    ) -> Vec<usize> {
+        let mut rows = Vec::new();
+        self.visit_folder_rows(folder_count, affected, |row, entry, values| {
+            if matches(entry, values) {
+                rows.push(row);
+            }
+        });
+        rows
+    }
+    pub(crate) fn retain_in_folders<T>(
+        &mut self,
+        folder_count: usize,
+        affected: &HashMap<u32, T>,
+        mut keep: impl FnMut(EntryView<'_>, &T) -> bool,
+    ) {
+        if affected.is_empty() {
+            return;
+        }
+        if self.base.is_none() {
+            self.retain(|entry| affected.get(&entry.parent).is_none_or(|v| keep(entry, v)));
+            return;
+        }
+        let mut removed = self.matching_rows_in_folders(folder_count, affected, |e, v| !keep(e, v));
+        // Match retain's swap-with-tail order without inspecting other rows.
+        removed.sort_unstable();
+        let mut pending = removed.as_slice();
+        while let Some((&row, rest)) = pending.split_first() {
+            pending = rest;
+            while pending.last() == Some(&(self.shared_len - 1)) {
+                self.remove_shared_row(self.shared_len - 1);
+                pending = &pending[..pending.len() - 1];
+            }
+            self.remove_shared_row(row);
+        }
     }
     /// The watched folder is small relative to the volume. Cache only its
     /// original row IDs on the immutable base, and visit subsequent edits separately.
@@ -268,6 +439,8 @@ impl EntryStore {
     /// remap keep this bounded; neither a second name pool nor a full hash table
     /// is needed while the existing index remains resident.
     fn reclaim_names(&mut self) {
+        self.name_blocks.take();
+        self.names_have_separators.take();
         self.garbage_hint = 0;
         let mut live = vec![0u64; self.names.len().div_ceil(64)];
         for record in &self.records {
@@ -307,9 +480,16 @@ impl EntryStore {
         }
         self.records.capacity() * 28
             + self
+                .name_blocks
+                .get()
+                .map_or(0, |blocks| std::mem::size_of_val(blocks.as_slice()))
+            + self
                 .folder_rows
                 .get()
                 .map_or(0, |(_, rows)| rows.capacity() * 4)
+            + self.rows_by_folder.get().map_or(0, |lookup| {
+                (lookup.rows.capacity() + lookup.starts.capacity()) * 4
+            })
             + self.names.capacity()
             + self.wide_times.capacity() * 16
             + self.intern.as_ref().map_or(0, |m| m.capacity() * 24)
@@ -321,6 +501,8 @@ impl EntryStore {
         unsafe { std::str::from_utf8_unchecked(&self.names[start + 4..start + 4 + length]) }
     }
     fn intern_name(&mut self, value: &str) -> u32 {
+        self.name_blocks.take();
+        self.names_have_separators.take();
         if self.intern.is_none() {
             if !self.names.is_empty() {
                 // A compact/loaded index receives a few watcher updates at a
@@ -356,6 +538,77 @@ impl EntryStore {
             self.shared_len = previous.len();
             self.base = Some(Arc::new(previous));
         }
+    }
+    /// Only names referenced by this snapshot enter the checkpoint. Packed
+    /// prefixes are at least four bytes apart and thus have distinct slots.
+    fn materialized(&self) -> Self {
+        let (base, patches) = self.compact_base();
+        let mut offsets = vec![u32::MAX; base.names.len().div_ceil(4)];
+        let mut first = 0;
+        let patches = patches.into_iter().flat_map(|p| p.keys()).copied();
+        for end in patches.clone().chain(std::iter::once(self.len())) {
+            for record in &base.records[first.min(base.len())..end.min(base.len())] {
+                offsets[record.0[0] as usize / 4] = 0;
+            }
+            first = end + 1;
+        }
+        let mut flat = Self::default();
+        let mut patch_names: HashMap<&str, Option<u32>> = HashMap::new();
+        let mut patch_lengths = [false; 256];
+        for row in patches.clone() {
+            let name = self.entry(row).name;
+            patch_names.insert(name, None);
+            patch_lengths[name.len() % 256] = true;
+        }
+        // The existing dictionary already shares offsets across rows. Copy
+        // each surviving byte range once and resolve names used by new rows.
+        let mut old = 0;
+        let mut run = 0;
+        while old < base.names.len() {
+            let name = base.name(old as u32);
+            let end = old + 4 + name.len();
+            if offsets[old / 4] == u32::MAX {
+                flat.names.extend_from_slice(&base.names[run..old]);
+                run = end;
+            } else {
+                let new = (flat.names.len() + old - run) as u32;
+                offsets[old / 4] = new;
+                if patch_lengths[name.len() % 256] {
+                    if let Some(offset) = patch_names.get_mut(name) {
+                        *offset = Some(new);
+                    }
+                }
+            }
+            old = end;
+        }
+        flat.names.extend_from_slice(&base.names[run..]);
+        flat.records.reserve_exact(self.len());
+        first = 0;
+        for end in patches.chain(std::iter::once(self.len())) {
+            if first < end {
+                flat.records.extend_from_slice(&base.records[first..end]);
+                for record in &mut flat.records[first..end] {
+                    record.0[0] = offsets[record.0[0] as usize / 4];
+                }
+                let start_key = first as u32 * 2;
+                let end_key = end as u32 * 2;
+                let start = base.wide_times.partition_point(|&(key, _)| key < start_key);
+                let stop = base.wide_times.partition_point(|&(key, _)| key < end_key);
+                flat.wide_times
+                    .extend_from_slice(&base.wide_times[start..stop]);
+            }
+            if end < self.len() {
+                let entry = self.entry(end);
+                let offset = patch_names
+                    .get_mut(entry.name)
+                    .unwrap()
+                    .get_or_insert_with(|| flat.intern_name(entry.name));
+                flat.push_record(entry, *offset);
+            }
+            first = end + 1;
+        }
+        flat.intern = None;
+        flat
     }
 }
 impl FromIterator<Entry> for EntryStore {
@@ -398,6 +651,7 @@ impl Iterator for OwnedEntries {
 impl ExactSizeIterator for OwnedEntries {}
 
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub(crate) struct FolderNode {
     pub(crate) parent: u32,
     pub(crate) offset: u32,
@@ -544,6 +798,7 @@ impl FolderStore {
     /// ordinary file edit never needs a full map of allocated path strings.
     /// Hash collisions are verified against the original path before returning.
     pub fn find_path(&self, path: &str) -> Option<u32> {
+        use rayon::prelude::*;
         if let Some(base) = &self.base {
             if let Some(id) = base.find_path(path) {
                 return Some(id);
@@ -553,18 +808,35 @@ impl FolderStore {
         let hash = hash_name(1, &normalized);
         let lookup = self.lookup.get_or_init(|| {
             let first = self.base.as_ref().map_or(0, |b| b.len());
-            let mut lookup: Vec<FolderLookup> = (first..self.len())
-                .map(|id| {
-                    let path = self.path(id);
-                    let hash = hash_name(1, &normalized_folder(&path));
-                    FolderLookup {
-                        low: hash as u32,
-                        high: (hash >> 32) as u32,
-                        id: id as u32,
-                    }
-                })
-                .collect();
-            lookup.sort_unstable_by_key(|key| (key.hash(), key.id));
+            let key = |(path, ancestry): &mut (String, Vec<u32>), id| {
+                self.write_path(id, path, ancestry);
+                let hash = if path.is_ascii() && !path.contains('/') {
+                    path.make_ascii_lowercase();
+                    hash_name(1, path.trim_end_matches('\\'))
+                } else {
+                    hash_name(1, &normalized_folder(path))
+                };
+                FolderLookup {
+                    low: hash as u32,
+                    high: (hash >> 32) as u32,
+                    id: id as u32,
+                }
+            };
+            let sort_key = |row: &FolderLookup| (row.hash(), row.id);
+            let ids = first..self.len();
+            let mut lookup: Vec<_>;
+            if ids.len() >= 16_384 {
+                lookup = ids
+                    .into_par_iter()
+                    .with_min_len(1024)
+                    .map_init(|| (String::new(), Vec::new()), key)
+                    .collect();
+                lookup.par_sort_unstable_by_key(sort_key);
+            } else {
+                let mut scratch = (String::new(), Vec::new());
+                lookup = ids.map(|id| key(&mut scratch, id)).collect();
+                lookup.sort_unstable_by_key(sort_key);
+            }
             lookup
         });
         let start = lookup.partition_point(|key| key.hash() < hash);
@@ -594,6 +866,20 @@ impl FolderStore {
             self.base = Some(Arc::new(std::mem::take(self)));
         }
     }
+    fn materialized(&self) -> Self {
+        let first = self.base.as_deref().unwrap_or(self);
+        let mut flat = Self::default();
+        flat.ids.clone_from(&first.ids);
+        flat.nodes.clone_from(&first.nodes);
+        flat.names.clone_from(&first.names);
+        // Overlay nodes form their own tree. Re-intern only the added paths
+        // so their common ancestors can reuse nodes from the checkpoint.
+        for id in first.ids.len()..self.len() {
+            flat.intern_path(&self.path(id));
+        }
+        flat.intern = None;
+        flat
+    }
 }
 impl FromIterator<String> for FolderStore {
     fn from_iter<T: IntoIterator<Item = String>>(iter: T) -> Self {
@@ -610,9 +896,12 @@ impl From<Vec<String>> for FolderStore {
     }
 }
 fn normalized_folder(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    let path = path.trim_end_matches(['\\', '/']);
+    if path.contains('/') {
+        path.replace('/', "\\").to_lowercase()
+    } else {
+        path.to_lowercase()
+    }
 }
 fn hash_name(parent: u32, value: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -631,6 +920,37 @@ pub struct Index {
     pub built_at: i64,
 }
 impl Index {
+    /// Only rows patched in either view (or newly visible at the tail) can
+    /// differ when both snapshots still use the same immutable records and paths.
+    pub(crate) fn changed_rows_since(&self, previous: &Self) -> Option<Vec<u32>> {
+        let same_folders =
+            Arc::ptr_eq(self.folders.base.as_ref()?, previous.folders.base.as_ref()?)
+                && self.folders.ids.is_empty()
+                && previous.folders.ids.is_empty();
+        if !same_folders
+            || !Arc::ptr_eq(self.entries.base.as_ref()?, previous.entries.base.as_ref()?)
+        {
+            return None;
+        }
+        let tail = self.len().saturating_sub(previous.len());
+        let upper_bound = self.entries.patches.len() + previous.entries.patches.len() + tail;
+        if upper_bound > 8192 {
+            return None;
+        }
+        let mut rows: Vec<_> = self
+            .entries
+            .patches
+            .keys()
+            .chain(previous.entries.patches.keys())
+            .copied()
+            .filter(|&row| row < self.len())
+            .chain(previous.len()..self.len())
+            .map(|row| row as u32)
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        Some(rows)
+    }
     pub fn share(&mut self) {
         self.entries.share();
         self.folders.share();
@@ -640,8 +960,8 @@ impl Index {
     }
     pub(crate) fn materialized(&self) -> Self {
         Self {
-            entries: self.entries.iter().map(EntryView::to_owned).collect(),
-            folders: self.folders.iter().collect(),
+            entries: self.entries.materialized(),
+            folders: self.folders.materialized(),
             roots: self.roots.clone(),
             excluded_folders: self.excluded_folders.clone(),
             scan_ms: self.scan_ms,
@@ -692,6 +1012,35 @@ impl Index {
 mod tests {
     use super::*;
     #[test]
+    fn folder_removals_match_full_retain_across_patched_and_appended_rows() {
+        let entry = |id: u32, parent| Entry {
+            name: format!("item-{id}"),
+            parent,
+            size: Some(u64::from(id)),
+            created: None,
+            modified: None,
+            is_dir: false,
+        };
+        let mut entries: EntryStore = (0..7).map(|id| entry(id, id % 2)).collect();
+        entries.share();
+        entries.set_parent(2, 2);
+        entries.retain(|e| e.size != Some(1));
+        entries.push(entry(7, 2));
+        let affected = HashMap::from([(0, ()), (2, ())]);
+        for mask in 0u32..256 {
+            let keep = |e: EntryView<'_>| mask & (1 << e.size.unwrap()) == 0;
+            let mut old = entries.clone();
+            old.retain(|e| !affected.contains_key(&e.parent) || keep(e));
+            let mut changed = entries.clone();
+            changed.retain_in_folders(3, &affected, |e, ()| keep(e));
+            assert_eq!(
+                changed.iter().map(EntryView::to_owned).collect::<Vec<_>>(),
+                old.iter().map(EntryView::to_owned).collect::<Vec<_>>(),
+                "removal mask {mask}"
+            );
+        }
+    }
+    #[test]
     fn shared_snapshot_changes_copy_only_patches_and_preserve_old_rows() {
         let mut old = Index::default();
         old.folders.push("C:\\자료".into());
@@ -733,6 +1082,14 @@ mod tests {
         assert_eq!(updated.folders.find_path("c:\\자료"), Some(0));
         assert_eq!(updated.folders.find_path("c:\\다른 폴더"), Some(1));
         let flat = updated.materialized();
+        // Removed names must not survive in the persisted dictionary.
+        assert!(
+            !flat
+                .entries
+                .names
+                .windows(11)
+                .any(|w| w == b"\x07\0\0\0file-17")
+        );
         for row in [0, 17, 99_999] {
             assert_eq!(flat.full_path(row), updated.full_path(row));
             assert_eq!(flat.entry(row).modified, Some(i64::MAX));
@@ -743,6 +1100,37 @@ mod tests {
         let loaded = crate::cache::load(&path, &[]).unwrap();
         assert_eq!(loaded.full_path(99_999), updated.full_path(99_999));
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn checkpoint_reuses_names_across_base_and_overlay_and_preserves_wide_times() {
+        let mut index = Index::default();
+        index.folders.push(r"C:\same".into());
+        let original = Entry {
+            name: "공통".into(),
+            parent: 0,
+            size: Some(17),
+            created: Some(-9),
+            modified: Some(i64::MAX),
+            is_dir: false,
+        };
+        index.entries.push(original.clone());
+        index.entries.push(Entry {
+            name: "gone".into(),
+            ..original.clone()
+        });
+        index.share();
+        index.entries.retain(|e| e.name != "gone");
+        for name in ["추가", "공통", "추가"] {
+            index.entries.push(Entry {
+                name: name.into(),
+                ..original.clone()
+            });
+        }
+        let flat = index.materialized();
+        assert_eq!(flat.entries.names.len(), 8 + "공통추가".len());
+        for row in 0..index.len() {
+            assert_eq!(flat.entry(row).to_owned(), index.entry(row).to_owned());
+        }
     }
     #[test]
     fn compact_records_are_28_bytes_and_lossless() {

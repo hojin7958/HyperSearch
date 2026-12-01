@@ -1,11 +1,7 @@
 //! Small cumulative metadata patches relative to a committed service snapshot.
 use crate::model::{Entry, Index};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    io::Read,
-    path::Path,
-};
+use std::{collections::HashMap, io::Read, path::Path};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
@@ -38,7 +34,7 @@ pub fn read(path: &Path) -> Result<Delta, String> {
     Ok(delta)
 }
 pub fn apply(index: &Index, delta: &Delta) -> Result<Index, String> {
-    let mut updates = HashMap::<(u32, String), Option<Entry>>::new();
+    let mut updates = HashMap::<u32, HashMap<String, Option<Entry>>>::new();
     for change in &delta.changes {
         let path = Path::new(&change.path);
         let parent = path.parent().ok_or("변경 항목 상위 경로 오류")?;
@@ -66,22 +62,22 @@ pub fn apply(index: &Index, delta: &Delta) -> Result<Index, String> {
             }
             None => None,
         };
-        updates.insert((parent, name.to_lowercase()), entry);
+        updates
+            .entry(parent)
+            .or_default()
+            .insert(name.to_lowercase(), entry);
     }
     let mut changed = index.clone();
-    let names: HashMap<u32, HashSet<&str>> =
-        updates
-            .keys()
-            .fold(HashMap::new(), |mut grouped, (parent, name)| {
-                grouped.entry(*parent).or_default().insert(name.as_str());
-                grouped
-            });
-    changed.entries.retain(|entry| {
-        !names
-            .get(&entry.parent)
-            .is_some_and(|names| names.contains(entry.name.to_lowercase().as_str()))
-    });
-    for entry in updates.into_values().flatten() {
+    changed
+        .entries
+        .retain_in_folders(changed.folders.len(), &updates, |entry, names| {
+            !names.contains_key(&entry.name.to_lowercase())
+        });
+    for entry in updates
+        .into_values()
+        .flat_map(HashMap::into_values)
+        .flatten()
+    {
         changed.entries.push(entry);
     }
     changed.built_at = delta.updated as i64;

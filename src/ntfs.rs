@@ -19,7 +19,9 @@ const MISSING_SIZE: u64 = u64::MAX;
 const NODE_DIRECTORY: u16 = 1;
 const NODE_REPARSE: u16 = 2;
 
-#[derive(Clone, Copy, Debug)]
+// QFMFT003 stores these integer fields in declaration order, little endian.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Node {
     frn: u64,
     parent: u64,
@@ -29,6 +31,21 @@ struct Node {
     size: u64,
     created: i64,
     modified: i64,
+}
+const _: () = assert!(std::mem::size_of::<Node>() == 48);
+
+impl Node {
+    #[cfg(target_endian = "big")]
+    fn swap_bytes(&mut self) {
+        self.frn = self.frn.swap_bytes();
+        self.parent = self.parent.swap_bytes();
+        self.name = self.name.swap_bytes();
+        self.name_len = self.name_len.swap_bytes();
+        self.flags = self.flags.swap_bytes();
+        self.size = self.size.swap_bytes();
+        self.created = self.created.swap_bytes();
+        self.modified = self.modified.swap_bytes();
+    }
 }
 
 #[derive(Default)]
@@ -1126,11 +1143,29 @@ mod win {
     ) -> Result<(), String> {
         let root = format!("{}:\\", snapshot.drive as char);
         let whole_volume = roots.len() == 1 && roots[0] == normalized(&root);
-        let mut directory_nodes: HashMap<u64, usize> = HashMap::new();
-        for (i, node) in snapshot.nodes.iter().enumerate() {
-            if node.flags & NODE_DIRECTORY != 0 {
-                directory_nodes.entry(node.frn).or_insert(i);
+        #[derive(Clone, Copy)]
+        enum Scope {
+            Inside,
+            Outside,
+            Ancestor,
+            Overlap,
+        }
+        fn scope_of(path: &str, roots: &[String]) -> Scope {
+            let key = normalized(path);
+            let inside = roots.iter().any(|r| child(&key, r));
+            let ancestor = roots.iter().any(|r| *r != key && child(r, &key));
+            match (inside, ancestor) {
+                (true, false) => Scope::Inside,
+                (false, false) => Scope::Outside,
+                (false, true) => Scope::Ancestor,
+                (true, true) => Scope::Overlap,
             }
+        }
+        struct Directory {
+            source: usize,
+            path: Option<String>,
+            folder: Option<u32>,
+            scope: Option<Scope>,
         }
         let root_ref = snapshot
             .nodes
@@ -1138,90 +1173,158 @@ mod win {
             .find(|n| n.frn & FRN_MASK == 5)
             .map(|n| n.frn)
             .ok_or("NTFS 루트 디렉터리가 없습니다.")?;
-        let mut paths: HashMap<u64, String> = HashMap::new();
-        paths.insert(root_ref, root);
+        let mut by_frn = HashMap::new();
+        let mut dirs = Vec::new();
+        for (source, node) in snapshot.nodes.iter().enumerate() {
+            if node.flags & NODE_DIRECTORY != 0 || node.frn == root_ref {
+                by_frn.entry(node.frn).or_insert_with(|| {
+                    let id = dirs.len();
+                    dirs.push(Directory {
+                        source,
+                        path: None,
+                        folder: None,
+                        scope: None,
+                    });
+                    id
+                });
+            }
+        }
+        let root_dir = &mut dirs[by_frn[&root_ref]];
+        root_dir.scope = Some(if whole_volume {
+            Scope::Inside
+        } else {
+            scope_of(&root, roots)
+        });
+        root_dir.path = Some(root);
+        fn join(parent: &str, name: &str) -> String {
+            let mut path = String::with_capacity(parent.len() + 1 + name.len());
+            path.push_str(parent);
+            if !parent.ends_with('\\') {
+                path.push('\\');
+            }
+            path.push_str(name);
+            path
+        }
         fn resolve(
-            frn: u64,
+            id: usize,
             snapshot: &Snapshot,
-            dirs: &HashMap<u64, usize>,
-            paths: &mut HashMap<u64, String>,
+            by_frn: &HashMap<u64, usize>,
+            dirs: &mut [Directory],
+            roots: &[String],
             depth: usize,
-        ) -> Option<()> {
-            if paths.contains_key(&frn) {
-                return Some(());
+        ) -> Option<Scope> {
+            if let Some(scope) = dirs[id].scope {
+                return Some(scope);
             }
             if depth > 256 {
                 return None;
             }
-            let node = &snapshot.nodes[*dirs.get(&frn)?];
-            if node.parent == frn {
+            let node = &snapshot.nodes[dirs[id].source];
+            if node.parent == node.frn {
                 return None;
             }
             // Do not index entries below junction/symlink directories.
             if node.flags & NODE_REPARSE != 0 {
                 return None;
             }
-            resolve(node.parent, snapshot, dirs, paths, depth + 1)?;
-            let parent = paths.get(&node.parent)?;
-            let path = format!(
-                "{}{}{}",
-                parent,
-                if parent.ends_with('\\') { "" } else { "\\" },
-                snapshot.name(node)
-            );
-            paths.insert(frn, path);
-            Some(())
+            let parent = *by_frn.get(&node.parent)?;
+            let parent_scope = resolve(parent, snapshot, by_frn, dirs, roots, depth + 1)?;
+            // Validate links and depth even in excluded branches. Once a
+            // branch is outside every root, its descendants need no paths.
+            let scope = if matches!(parent_scope, Scope::Outside) {
+                Scope::Outside
+            } else {
+                let path = join(dirs[parent].path.as_deref()?, snapshot.name(node));
+                let scope = match parent_scope {
+                    Scope::Ancestor | Scope::Overlap => scope_of(&path, roots),
+                    other => other,
+                };
+                if !matches!(scope, Scope::Outside) {
+                    dirs[id].path = Some(path);
+                }
+                scope
+            };
+            dirs[id].scope = Some(scope);
+            Some(scope)
         }
-        let mut folder_ids: HashMap<u64, u32> = HashMap::new();
+        let mut last_parent = None;
         for node in &snapshot.nodes {
             if node.frn & FRN_MASK < 16 {
                 continue;
             }
-            if resolve(node.parent, snapshot, &directory_nodes, &mut paths, 0).is_none() {
-                index.skipped += 1;
-                continue;
-            }
-            let parent = &paths[&node.parent];
-            let name = snapshot.name(node);
-            let is_dir = node.flags & NODE_DIRECTORY != 0;
-            // A whole-volume search needs no per-file path allocation or
-            // lowercase scope check. Folder paths still populate the tree.
-            let full = (!whole_volume || is_dir).then(|| {
-                format!(
-                    "{parent}{}{name}",
-                    if parent.ends_with('\\') { "" } else { "\\" }
-                )
-            });
-            if !whole_volume {
-                let key = normalized(full.as_ref().unwrap());
-                if !roots.iter().any(|r| child(&key, r)) || roots.contains(&key) {
-                    continue;
-                }
-            }
-            let id = if let Some(&id) = folder_ids.get(&node.parent) {
+            let id = if let Some((_, id)) = last_parent.filter(|&(frn, _)| frn == node.parent) {
+                id
+            } else if let Some(&id) = by_frn.get(&node.parent) {
+                last_parent = Some((node.parent, id));
                 id
             } else {
-                let id = u32::try_from(index.folders.len())
+                index.skipped += 1;
+                continue;
+            };
+            let Some(scope) = dirs[id]
+                .scope
+                .or_else(|| resolve(id, snapshot, &by_frn, &mut dirs, roots, 0))
+            else {
+                index.skipped += 1;
+                continue;
+            };
+            if matches!(scope, Scope::Outside) {
+                continue;
+            }
+            let directory = &mut dirs[id];
+            let parent = directory.path.as_deref().unwrap();
+            let name = snapshot.name(node);
+            let is_dir = node.flags & NODE_DIRECTORY != 0;
+            if !whole_volume {
+                // All ordinary children of a directory share scope. Only a
+                // nested configured root itself is excluded from its ancestor.
+                let check_full = match scope {
+                    Scope::Outside => unreachable!(),
+                    Scope::Ancestor if !name.contains(['/', '\\']) => continue,
+                    Scope::Ancestor | Scope::Overlap => true,
+                    // Slash-only raw names can normalize back to the parent.
+                    Scope::Inside => {
+                        name.is_empty()
+                            || (name.ends_with(['/', '\\'])
+                                && name.bytes().all(|b| b == b'/' || b == b'\\'))
+                    }
+                };
+                if check_full {
+                    let key = normalized(&join(parent, name));
+                    if !roots.iter().any(|r| child(&key, r)) || roots.contains(&key) {
+                        continue;
+                    }
+                }
+            }
+            let folder = if let Some(folder) = directory.folder {
+                folder
+            } else {
+                let folder = u32::try_from(index.folders.len())
                     .map_err(|_| "NTFS 폴더 수가 너무 많습니다.")?;
-                index.folders.push(parent.clone());
-                folder_ids.insert(node.parent, id);
-                id
+                index.folders.push(parent.to_owned());
+                directory.folder = Some(folder);
+                folder
             };
             index.entries.push_view(EntryView {
                 name,
-                parent: id,
+                parent: folder,
                 size: (!is_dir && node.size != MISSING_SIZE).then_some(node.size),
                 created: (node.created != MISSING_TIME).then_some(node.created),
                 modified: (node.modified != MISSING_TIME).then_some(node.modified),
                 is_dir,
             });
-            // Empty directories need public folder IDs too, so a subsequent
-            // ordinary watcher creation can attach children without a rebuild.
-            if is_dir && node.flags & NODE_REPARSE == 0 && !folder_ids.contains_key(&node.frn) {
-                let id = u32::try_from(index.folders.len())
+            if is_dir && node.flags & NODE_REPARSE == 0 {
+                let child_id = by_frn[&node.frn];
+                if dirs[child_id].folder.is_some() {
+                    continue;
+                }
+                // Preserve public folder order, including empty directories.
+                let folder = u32::try_from(index.folders.len())
                     .map_err(|_| "NTFS 폴더 수가 너무 많습니다.")?;
-                index.folders.push(full.unwrap());
-                folder_ids.insert(node.frn, id);
+                index
+                    .folders
+                    .push(join(dirs[id].path.as_deref().unwrap(), name));
+                dirs[child_id].folder = Some(folder);
             }
         }
         index.skipped += snapshot.skipped;
@@ -2100,6 +2203,70 @@ mod win {
             assert_eq!(scoped.entries.len(), 1);
             assert_eq!(scoped.entry(0).name, "보고서.txt");
         }
+
+        #[test]
+        fn scoped_directory_cache_preserves_rows_for_nested_roots_links_and_missing_parents() {
+            let mut snapshot = Snapshot {
+                drive: b'C',
+                ..Default::default()
+            };
+            for (frn, parent, name, dir, reparse) in [
+                (5, 5, ".", true, false),
+                (41, 40, "early.txt", false, false),
+                (40, 30, "nested", true, false),
+                (30, 5, "DaTa", true, false),
+                (41, 30, "alias.txt", false, false),
+                (42, 5, r"DaTa\odd.txt", false, false),
+                (43, 30, "/", false, false),
+                (50, 5, "database", true, false),
+                (51, 50, "else.txt", false, false),
+                (52, 30, "jump", true, true),
+                (53, 52, "hidden", false, false),
+                (60, 61, "cycle", true, false),
+                (61, 60, "back", true, false),
+                (62, 99, "orphan", false, false),
+            ] {
+                snapshot
+                    .add(&Parsed {
+                        frn,
+                        is_dir: dir,
+                        is_reparse: reparse,
+                        names: vec![FileName {
+                            parent,
+                            namespace: 1,
+                            name: name.into(),
+                        }],
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let mut all = Index::default();
+            append_index(&mut all, &snapshot, &["c:".into()]).unwrap();
+            assert_eq!(all.skipped, 4);
+            for scope in [
+                vec![r"c:\data".to_string()],
+                vec![r"c:\data\nested".to_string()],
+                vec![r"c:\data".to_string(), r"c:\data\nested".to_string()],
+                vec!["c:".to_string(), r"c:\data".to_string()],
+            ] {
+                let mut filtered = Index::default();
+                append_index(&mut filtered, &snapshot, &scope).unwrap();
+                let expected: Vec<_> = (0..all.len())
+                    .map(|row| all.full_path(row))
+                    .filter(|path| {
+                        let key = normalized(path);
+                        scope.iter().any(|r| child(&key, r)) && !scope.contains(&key)
+                    })
+                    .collect();
+                assert_eq!(
+                    (0..filtered.len())
+                        .map(|row| filtered.full_path(row))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(filtered.skipped, all.skipped);
+            }
+        }
     }
 }
 
@@ -2158,35 +2325,49 @@ fn load_snapshots(path: &Path) -> Result<Vec<Snapshot>, String> {
         if n > 10_000_000 || bytes > 512 * 1024 * 1024 || n as u64 * 48 + bytes as u64 > remaining {
             return Err("NTFS 상태 파일 크기 오류".into());
         }
-        let mut nodes = Vec::with_capacity(n);
-        for _ in 0..n {
-            let b = read::<48>(&mut reader, &mut remaining)?;
-            nodes.push(Node {
-                frn: u64_at(&b, 0).unwrap(),
-                parent: u64_at(&b, 8).unwrap(),
-                name: u32_at(&b, 16).unwrap(),
-                name_len: u16_at(&b, 20).unwrap(),
-                flags: u16_at(&b, 22).unwrap(),
-                size: u64_at(&b, 24).unwrap(),
-                created: i64_at(&b, 32).unwrap(),
-                modified: i64_at(&b, 40).unwrap(),
-            });
-        }
+        let mut nodes = vec![Node::default(); n];
+        // repr(C) and the size assertion above exclude padding. Every bit
+        // pattern is a valid integer, including after a partial file read.
+        let records =
+            unsafe { std::slice::from_raw_parts_mut(nodes.as_mut_ptr().cast::<u8>(), n * 48) };
+        reader.read_exact(records).map_err(|e| e.to_string())?;
+        remaining -= records.len() as u64;
+        #[cfg(target_endian = "big")]
+        nodes.iter_mut().for_each(Node::swap_bytes);
         let mut names = vec![0; bytes];
         reader.read_exact(&mut names).map_err(|e| e.to_string())?;
         remaining -= bytes as u64;
-        for node in &nodes {
+        let clean_pool = std::str::from_utf8(&names)
+            .ok()
+            .filter(|_| memchr::memchr3(b'\\', b'/', 0, &names).is_none());
+        let check = |node: &Node| -> Result<(), &'static str> {
             let start = node.name as usize;
             let end = start
                 .checked_add(node.name_len as usize)
                 .ok_or("NTFS 이름 범위 오류")?;
-            let s = names
-                .get(start..end)
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .ok_or("NTFS 이름 범위 오류")?;
-            if s.contains(['\\', '/', '\0']) || s.is_empty() {
-                return Err("NTFS 이름 오류".into());
+            if let Some(pool) = clean_pool {
+                pool.get(start..end).ok_or("NTFS 이름 범위 오류")?;
+            } else {
+                // Unused bytes can remain after journal updates. Validate
+                // every referenced slice even when the pool has unused gaps.
+                let name = names
+                    .get(start..end)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .ok_or("NTFS 이름 범위 오류")?;
+                if memchr::memchr3(b'\\', b'/', 0, name.as_bytes()).is_some() {
+                    return Err("NTFS 이름 오류");
+                }
             }
+            if start == end {
+                return Err("NTFS 이름 오류");
+            }
+            Ok(())
+        };
+        if n >= 32_768 {
+            use rayon::prelude::*;
+            nodes.par_iter().with_min_len(8192).try_for_each(check)?;
+        } else {
+            nodes.iter().try_for_each(check)?;
         }
         snapshots.push(Snapshot {
             drive,
@@ -2232,17 +2413,26 @@ fn save_snapshot_refs<'a>(
             w.write_all(&s.skipped.to_le_bytes())?;
             w.write_all(&(s.nodes.len() as u32).to_le_bytes())?;
             w.write_all(&(s.names.len() as u32).to_le_bytes())?;
-            for n in &s.nodes {
-                let mut record = [0u8; 48];
-                record[0..8].copy_from_slice(&n.frn.to_le_bytes());
-                record[8..16].copy_from_slice(&n.parent.to_le_bytes());
-                record[16..20].copy_from_slice(&n.name.to_le_bytes());
-                record[20..22].copy_from_slice(&n.name_len.to_le_bytes());
-                record[22..24].copy_from_slice(&n.flags.to_le_bytes());
-                record[24..32].copy_from_slice(&n.size.to_le_bytes());
-                record[32..40].copy_from_slice(&n.created.to_le_bytes());
-                record[40..48].copy_from_slice(&n.modified.to_le_bytes());
-                w.write_all(&record)?;
+            for block in s.nodes.chunks(16_384) {
+                #[cfg(target_endian = "big")]
+                let encoded: Vec<Node> = block
+                    .iter()
+                    .copied()
+                    .map(|mut n| {
+                        n.swap_bytes();
+                        n
+                    })
+                    .collect();
+                #[cfg(target_endian = "big")]
+                let block = encoded.as_slice();
+                // Node contains only initialized integers and no padding.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        block.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(block),
+                    )
+                };
+                w.write_all(bytes)?;
             }
             w.write_all(&s.names)?;
         }
@@ -2260,6 +2450,61 @@ fn save_snapshot_refs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_sidecar_layout_round_trips_and_checks_name_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "hyperfinder-sidecar-layout-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("old.bin");
+        let output = dir.join("new.bin");
+        let mut wire = b"QFMFT003".to_vec();
+        wire.extend(1u32.to_le_bytes());
+        wire.push(b'C');
+        for value in [710u64, 9347, 19, 17] {
+            wire.extend(value.to_le_bytes());
+        }
+        wire.extend(1u32.to_le_bytes());
+        let name = "가.pdf".as_bytes();
+        wire.extend((name.len() as u32).to_le_bytes());
+        wire.extend(0x000a_0000_0000_0021u64.to_le_bytes());
+        wire.extend(91u64.to_le_bytes());
+        let offset_at = wire.len();
+        wire.extend(0u32.to_le_bytes());
+        wire.extend((name.len() as u16).to_le_bytes());
+        wire.extend(2u16.to_le_bytes());
+        wire.extend(12_345_678_901u64.to_le_bytes());
+        wire.extend((-812_345i64).to_le_bytes());
+        wire.extend(1_723_456_789i64.to_le_bytes());
+        wire.extend(name);
+        std::fs::write(&source, &wire).unwrap();
+        let snapshots = load_snapshots(&source).unwrap();
+        let node = snapshots[0].nodes[0];
+        assert_eq!(
+            (node.parent, node.size, node.created, node.modified),
+            (91, 12_345_678_901, -812_345, 1_723_456_789)
+        );
+        assert_eq!(snapshots[0].name(&node), "가.pdf");
+        save_snapshots(&output, &snapshots).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), wire);
+        wire[offset_at..offset_at + 4].copy_from_slice(&1u32.to_le_bytes());
+        wire[offset_at + 4..offset_at + 6].copy_from_slice(&2u16.to_le_bytes());
+        std::fs::write(&source, &wire).unwrap();
+        assert!(load_snapshots(&source).is_err());
+        wire[offset_at..offset_at + 4].copy_from_slice(&3u32.to_le_bytes());
+        let end = wire.len();
+        wire[end - 4] = b'/';
+        std::fs::write(&source, &wire).unwrap();
+        assert!(load_snapshots(&source).is_err());
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_file(output).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     #[test]
     #[ignore = "opt-in read-only snapshot benchmark; writes only a unique private fixture"]
     fn snapshot_io_benchmark() {

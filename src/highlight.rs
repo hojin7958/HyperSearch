@@ -13,33 +13,31 @@ impl Highlighter {
         match_path: bool,
         column: usize,
     ) -> Vec<Range<usize>> {
+        let [name, parent] = self.row_spans(name, parent, match_path);
+        if column == 0 { name } else { parent }
+    }
+    pub fn row_spans(&self, name: &str, parent: &str, match_path: bool) -> [Vec<Range<usize>>; 2] {
+        if self.0.is_none() {
+            return Default::default();
+        }
         if !match_path {
-            return if column == 0 {
-                self.spans(name)
-            } else {
-                Vec::new()
-            };
+            return [self.spans(name), Vec::new()];
         }
         let separator = if parent.ends_with('\\') { "" } else { "\\" };
         let path = format!("{parent}{separator}{name}");
-        let offset = if column == 0 {
-            parent.encode_utf16().count() + separator.len()
-        } else {
-            0
-        };
-        let length = if column == 0 {
-            name.encode_utf16().count()
-        } else {
-            parent.encode_utf16().count()
-        };
-        self.spans(&path)
-            .into_iter()
-            .filter_map(|span| {
-                let start = span.start.max(offset);
-                let end = span.end.min(offset + length);
-                (start < end).then(|| start - offset..end - offset)
-            })
-            .collect()
+        let parent_len = parent.encode_utf16().count();
+        let name_start = parent_len + separator.len();
+        let mut name_spans = Vec::new();
+        let mut parent_spans = Vec::new();
+        for span in self.spans(&path) {
+            if span.start < parent_len {
+                parent_spans.push(span.start..span.end.min(parent_len));
+            }
+            if span.end > name_start {
+                name_spans.push(span.start.saturating_sub(name_start)..span.end - name_start);
+            }
+        }
+        [name_spans, parent_spans]
     }
     pub fn new(query: &str, mode: SearchMode, case_sensitive: bool) -> Self {
         let expression = match mode {
@@ -68,12 +66,16 @@ impl Highlighter {
         let Some(regex) = &self.0 else {
             return Vec::new();
         };
+        let mut previous_byte = 0;
+        let mut previous_utf16 = 0;
         regex
             .find_iter(text)
             .filter(|m| !m.is_empty())
             .map(|m| {
-                let start = text[..m.start()].encode_utf16().count();
-                start..start + m.as_str().encode_utf16().count()
+                let start = previous_utf16 + text[previous_byte..m.start()].encode_utf16().count();
+                previous_byte = m.end();
+                previous_utf16 = start + m.as_str().encode_utf16().count();
+                start..previous_utf16
             })
             .collect()
     }

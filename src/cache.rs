@@ -1,6 +1,7 @@
 //! A bounded, versioned binary cache. Lengths are checked against the actual
 //! remaining file bytes before allocation, rather than trusting serde lengths.
-use crate::model::{Entry, EntryStore, FolderNode, FolderStore, Index, Record};
+use crate::model::{Entry, EntryStore, FolderNode, FolderStore, Index, NAME_BLOCK_BYTES, Record};
+use rayon::prelude::*;
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
@@ -179,34 +180,23 @@ fn load_compact(
         return Err("압축 인덱스 길이가 올바르지 않습니다".into());
     }
     let mut folders = FolderStore::default();
-    folders.ids.try_reserve_exact(folder_count).map_err(err)?;
-    for _ in 0..folder_count {
-        folders.ids.push(input.u32()?);
-    }
-    folders.nodes.try_reserve_exact(node_count).map_err(err)?;
-    for _ in 0..node_count {
-        folders.nodes.push(FolderNode {
-            parent: input.u32()?,
-            offset: input.u32()?,
-            len: input.u32()?,
-        });
-    }
+    folders.ids = input
+        .words::<1>(folder_count)?
+        .into_iter()
+        .map(|[id]| id)
+        .collect();
+    folders.nodes = input
+        .words::<3>(node_count)?
+        .into_iter()
+        .map(|[parent, offset, len]| FolderNode {
+            parent,
+            offset,
+            len,
+        })
+        .collect();
     folders.names = input.buffer(folder_bytes)?;
     let mut entries = EntryStore::default();
-    entries.records.try_reserve_exact(count).map_err(err)?;
-    entries.records.resize(count, Record([0; 7]));
-    // Record is a repr-transparent array of u32 (28 bytes, no padding).
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(entries.records.as_mut_ptr().cast::<u8>(), count * 28)
-    };
-    input.read_buffer(bytes)?;
-    if cfg!(target_endian = "big") {
-        for r in &mut entries.records {
-            for v in &mut r.0 {
-                *v = u32::from_le(*v);
-            }
-        }
-    }
+    entries.records = input.words::<7>(count)?.into_iter().map(Record).collect();
     entries.names = input.buffer(name_bytes)?;
     entries
         .wide_times
@@ -230,7 +220,14 @@ fn load_compact(
 
 pub fn save(path: &Path, index: &Index) -> Result<(), String> {
     if index.is_shared() {
-        return save(path, &index.materialized());
+        let mut flat = index.materialized();
+        if compact_bytes(&flat) > MAX_BYTES {
+            // Older dictionaries may contain multiple offsets for identical
+            // text. Re-intern the live values before applying the size limit.
+            flat.entries = index.entries.iter().map(|entry| entry.to_owned()).collect();
+            flat.folders = index.folders.iter().collect();
+        }
+        return save(path, &flat);
     }
     validate(index)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -247,7 +244,7 @@ pub fn save(path: &Path, index: &Index) -> Result<(), String> {
             .create_new(true)
             .open(&temp)
             .map_err(err)?;
-        let mut output = BufWriter::new(file);
+        let mut output = BufWriter::with_capacity(256 * 1024, file);
         output.write_all(MAGIC).map_err(err)?;
         output.write_all(&VERSION.to_le_bytes()).map_err(err)?;
         output
@@ -275,23 +272,27 @@ pub fn save(path: &Path, index: &Index) -> Result<(), String> {
                 .write_all(&(length as u32).to_le_bytes())
                 .map_err(err)?;
         }
-        for &id in &folders.ids {
-            output.write_all(&id.to_le_bytes()).map_err(err)?;
-        }
-        for n in &folders.nodes {
-            for value in [n.parent, n.offset, n.len] {
-                output.write_all(&value.to_le_bytes()).map_err(err)?;
+        if cfg!(target_endian = "little") {
+            // FolderNode has exactly its three u32 fields in disk order.
+            const { assert!(std::mem::size_of::<FolderNode>() == 12) };
+            unsafe {
+                write_table(&mut output, &folders.ids)?;
+                write_table(&mut output, &folders.nodes)?;
+            }
+        } else {
+            for &id in &folders.ids {
+                output.write_all(&id.to_le_bytes()).map_err(err)?;
+            }
+            for n in &folders.nodes {
+                for value in [n.parent, n.offset, n.len] {
+                    output.write_all(&value.to_le_bytes()).map_err(err)?;
+                }
             }
         }
         output.write_all(&folders.names).map_err(err)?;
         if cfg!(target_endian = "little") {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    entries.records.as_ptr().cast::<u8>(),
-                    entries.len() * 28,
-                )
-            };
-            output.write_all(bytes).map_err(err)?;
+            // Record is transparent over [u32; 7].
+            unsafe { write_table(&mut output, &entries.records)? };
         } else {
             for record in &entries.records {
                 for value in record.0 {
@@ -320,6 +321,10 @@ pub fn save(path: &Path, index: &Index) -> Result<(), String> {
     result
 }
 
+fn invalid_record() -> String {
+    "인덱스 경로 또는 항목이 올바르지 않습니다".to_owned()
+}
+
 fn validate(index: &Index) -> Result<(), String> {
     if index.entries.len() > MAX_ENTRIES
         || index.folders.len() > MAX_FOLDERS
@@ -328,7 +333,7 @@ fn validate(index: &Index) -> Result<(), String> {
     {
         return Err("인덱스 항목 수가 최대 범위를 초과했습니다".into());
     }
-    let invalid = || "인덱스 경로 또는 항목이 올바르지 않습니다".to_owned();
+    let invalid = invalid_record;
     if index
         .roots
         .iter()
@@ -339,7 +344,44 @@ fn validate(index: &Index) -> Result<(), String> {
     }
     let folders = &index.folders;
     let entries = &index.entries;
+    if entries.len() >= 65_536 {
+        let (folder_result, entry_result) = rayon::join(
+            || validate_folders(folders),
+            || validate_entries(entries, folders.len()),
+        );
+        folder_result?;
+        entry_result?;
+    } else {
+        validate_folders(folders)?;
+        validate_entries(entries, folders.len())?;
+    }
+    if compact_bytes(index) > MAX_BYTES {
+        return Err("인덱스가 캐시 최대 크기를 초과했습니다".into());
+    }
+    Ok(())
+}
+
+fn compact_bytes(index: &Index) -> u64 {
+    let folders = &index.folders;
+    let entries = &index.entries;
+    68 + folders.ids.len() as u64 * 4
+        + folders.nodes.len() as u64 * 12
+        + folders.names.len() as u64
+        + entries.len() as u64 * 28
+        + entries.names.len() as u64
+        + entries.wide_times.len() as u64 * 12
+        + index
+            .roots
+            .iter()
+            .chain(index.excluded_folders.iter())
+            .map(|r| 4 + r.len() as u64)
+            .sum::<u64>()
+}
+
+fn validate_folders(folders: &FolderStore) -> Result<(), String> {
+    let invalid = invalid_record;
     let folder_text = std::str::from_utf8(&folders.names).map_err(err)?;
+    let pool_has_nul = memchr::memchr(0, &folders.names).is_some();
     let mut path_lengths = Vec::<u32>::with_capacity(folders.nodes.len());
     for (id, n) in folders.nodes.iter().enumerate() {
         let start = n.offset as usize;
@@ -349,7 +391,7 @@ fn validate(index: &Index) -> Result<(), String> {
             || end > folders.names.len()
             || !folder_text.is_char_boundary(start)
             || !folder_text.is_char_boundary(end)
-            || folder_text[start..end].contains('\0')
+            || (pool_has_nul && folder_text[start..end].contains('\0'))
         {
             return Err(invalid());
         }
@@ -372,23 +414,57 @@ fn validate(index: &Index) -> Result<(), String> {
     {
         return Err(invalid());
     }
-    // Validate the entire length-prefixed pool before any unchecked name view.
-    let mut position = 0;
-    while position < entries.names.len() {
-        if entries.names.len() - position < 4 {
-            return Err(invalid());
+    Ok(())
+}
+
+fn validate_entries(entries: &EntryStore, folder_count: usize) -> Result<(), String> {
+    let invalid = invalid_record;
+    // Mark each validated name prefix. Records can reuse a name many times;
+    // a bit lookup checks its exact boundary without decoding its text again.
+    let mut name_starts = vec![0u64; entries.names.len().div_ceil(64)];
+    // Row offsets are untrusted hints. Pick word-aligned ones to divide the
+    // bitmap without overlap. Each slice must parse exactly from its first
+    // byte through its end, proving every split is a real filename boundary.
+    let mut anchors = Vec::new();
+    if entries.len() >= 65_536 && entries.names.len() >= 512 * 1024 {
+        let stride = (entries.records.len() / 65_536).max(1);
+        anchors.extend(entries.records.iter().step_by(stride).filter_map(|record| {
+            let start = record.0[0] as usize;
+            (start % 64 == 0 && start < entries.names.len()).then_some(start)
+        }));
+        anchors.sort_unstable();
+    }
+    let mut start = 0;
+    let mut chunks = Vec::new();
+    let mut bits = &mut name_starts[..];
+    for end in anchors
+        .into_iter()
+        .chain(std::iter::once(entries.names.len()))
+    {
+        if end == start || (end != entries.names.len() && end - start < 256 * 1024) {
+            continue;
         }
-        let length =
-            u32::from_le_bytes(entries.names[position..position + 4].try_into().unwrap()) as usize;
-        let end = position.checked_add(4 + length).ok_or_else(invalid)?;
-        if length == 0 || length > MAX_NAME_BYTES || end > entries.names.len() {
-            return Err(invalid());
-        }
-        let text = std::str::from_utf8(&entries.names[position + 4..end]).map_err(err)?;
-        if text.contains('\0') {
-            return Err(invalid());
-        }
-        position = end;
+        let (local, rest) = bits.split_at_mut((end - start).div_ceil(64));
+        chunks.push((start, &entries.names[start..end], local));
+        bits = rest;
+        start = end;
+    }
+    let parts = if chunks.len() > 1 {
+        chunks
+            .into_par_iter()
+            .map(validate_name_block)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        chunks
+            .into_iter()
+            .map(validate_name_block)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut boundaries = vec![0];
+    let mut names_have_separators = false;
+    for (ends, separators) in parts {
+        boundaries.extend(ends);
+        names_have_separators |= separators;
     }
     let mut last = None;
     for &(key, _) in &entries.wide_times {
@@ -397,28 +473,15 @@ fn validate(index: &Index) -> Result<(), String> {
         }
         last = Some(key);
     }
-    for (row, record) in entries.records.iter().enumerate() {
+    let valid_row = |(row, record): (usize, &Record)| {
         let r = record.0;
         let start = r[0] as usize;
-        if start
-            .checked_add(4)
-            .is_none_or(|end| end > entries.names.len())
-            || r[1] as usize >= folders.len()
+        if start >= entries.names.len()
+            || name_starts[start / 64] & (1 << (start % 64)) == 0
+            || r[1] as usize >= folder_count
             || r[6] & !3 != 0
         {
-            return Err(invalid());
-        }
-        let length =
-            u32::from_le_bytes(entries.names[start..start + 4].try_into().unwrap()) as usize;
-        let end = start.checked_add(4 + length).ok_or_else(invalid)?;
-        if length == 0 || length > MAX_NAME_BYTES || end > entries.names.len() {
-            return Err(invalid());
-        }
-        if std::str::from_utf8(&entries.names[start + 4..end])
-            .map_err(err)?
-            .contains('\0')
-        {
-            return Err(invalid());
+            return false;
         }
         for (kind, time) in [(0, r[4]), (1, r[5])] {
             if time == u32::MAX - 1
@@ -427,27 +490,62 @@ fn validate(index: &Index) -> Result<(), String> {
                     .binary_search_by_key(&(row as u32 * 2 + kind), |&(k, _)| k)
                     .is_err()
             {
-                return Err(invalid());
+                return false;
             }
         }
+        true
+    };
+    let valid = if entries.len() >= 65_536 {
+        entries
+            .records
+            .par_iter()
+            .enumerate()
+            .with_min_len(32 * 1024)
+            .all(valid_row)
+    } else {
+        entries.records.iter().enumerate().all(valid_row)
+    };
+    if !valid {
+        return Err(invalid());
     }
-    let bytes = 68
-        + folders.ids.len() as u64 * 4
-        + folders.nodes.len() as u64 * 12
-        + folders.names.len() as u64
-        + entries.len() as u64 * 28
-        + entries.names.len() as u64
-        + entries.wide_times.len() as u64 * 12
-        + index
-            .roots
-            .iter()
-            .chain(index.excluded_folders.iter())
-            .map(|r| 4 + r.len() as u64)
-            .sum::<u64>();
-    if bytes > MAX_BYTES {
-        return Err("인덱스가 캐시 최대 크기를 초과했습니다".into());
-    }
+    // Reuse the validated partitions on the first search of this snapshot.
+    let _ = entries.name_blocks.set(boundaries);
+    let _ = entries.names_have_separators.set(names_have_separators);
     Ok(())
+}
+
+fn validate_name_block(
+    (start, bytes, starts): (usize, &[u8], &mut [u64]),
+) -> Result<(Vec<usize>, bool), String> {
+    let mut ends = Vec::new();
+    let mut pos = 0;
+    let mut block_start = 0;
+    let mut has_separator = false;
+    while pos < bytes.len() {
+        let tail = &bytes[pos..];
+        if tail.len() < 4 {
+            return Err(invalid_record());
+        }
+        let length = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+        if length == 0 || length > MAX_NAME_BYTES || length > tail.len() - 4 {
+            return Err(invalid_record());
+        }
+        let name = &tail[4..4 + length];
+        std::str::from_utf8(name).map_err(|_| invalid_record())?;
+        if let Some(first) = memchr::memchr3(0, b'/', b'\\', name) {
+            if name[first] == 0 || memchr::memchr(0, &name[first + 1..]).is_some() {
+                return Err(invalid_record());
+            }
+            has_separator = true;
+        }
+        starts[pos / 64] |= 1u64 << (pos % 64);
+        pos += 4 + length;
+        if pos - block_start >= NAME_BLOCK_BYTES || pos == bytes.len() {
+            ends.push(start + pos);
+            block_start = pos;
+        }
+    }
+    Ok((ends, has_separator))
 }
 
 fn normalized_roots(roots: &[String]) -> Vec<String> {
@@ -465,6 +563,83 @@ struct Input {
     remaining: u64,
 }
 impl Input {
+    /// These disk tables consist entirely of little-endian u32s. Arrays have
+    /// no padding and every bit pattern is valid before semantic validation.
+    fn words<const N: usize>(&mut self, count: usize) -> Result<Vec<[u32; N]>, String> {
+        #[cfg(windows)]
+        // Arrays of u32 have no padding and all bit patterns are valid.
+        let values = unsafe { self.bulk::<[u32; N]>(count)? };
+        #[cfg(not(windows))]
+        let values = {
+            let mut values = Vec::new();
+            values.try_reserve_exact(count).map_err(err)?;
+            values.resize(count, [0; N]);
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    values.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(values.as_slice()),
+                )
+            };
+            self.read_buffer(bytes)?;
+            values
+        };
+        #[cfg(target_endian = "big")]
+        let values = {
+            let mut values = values;
+            for value in values.as_flattened_mut() {
+                *value = u32::from_le(*value);
+            }
+            values
+        };
+        Ok(values)
+    }
+    /// Fill the final allocation without clearing all its pages before the
+    /// kernel writes them again. File::open gives us a synchronous handle.
+    /// T must contain no padding and accept every bit pattern.
+    #[cfg(windows)]
+    unsafe fn bulk<T: Copy>(&mut self, count: usize) -> Result<Vec<T>, String> {
+        use std::{io::BufRead, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        let length = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(invalid_record)?;
+        if length as u64 > self.remaining {
+            return Err("인덱스 파일이 불완전합니다".into());
+        }
+        let mut values = Vec::<T>::new();
+        values.try_reserve_exact(count).map_err(err)?;
+        let target = values.as_mut_ptr().cast::<u8>();
+        // Start with the bytes already buffered while reading the header.
+        let buffered = self.reader.buffer();
+        let mut done = length.min(buffered.len());
+        unsafe { std::ptr::copy_nonoverlapping(buffered.as_ptr(), target, done) };
+        self.reader.consume(done);
+        while done < length {
+            let mut read = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.reader.get_ref().as_raw_handle(),
+                    target.add(done),
+                    (length - done).min(u32::MAX as usize) as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(err(std::io::Error::last_os_error()));
+            }
+            if read == 0 {
+                return Err("인덱스 파일이 불완전합니다".into());
+            }
+            done += read as usize;
+        }
+        // All bytes are initialized; callers use only u8 and u32 arrays, for
+        // which every bit pattern is valid. Partial reads never set the length.
+        unsafe { values.set_len(count) };
+        self.remaining -= length as u64;
+        Ok(values)
+    }
+    #[cfg(not(windows))]
     fn read_buffer(&mut self, bytes: &mut [u8]) -> Result<(), String> {
         if bytes.len() as u64 > self.remaining {
             return Err("인덱스 파일이 불완전합니다".into());
@@ -473,6 +648,12 @@ impl Input {
         self.remaining -= bytes.len() as u64;
         Ok(())
     }
+    #[cfg(windows)]
+    fn buffer(&mut self, length: usize) -> Result<Vec<u8>, String> {
+        // A byte accepts every input bit pattern.
+        unsafe { self.bulk::<u8>(length) }
+    }
+    #[cfg(not(windows))]
     fn buffer(&mut self, length: usize) -> Result<Vec<u8>, String> {
         if length as u64 > self.remaining {
             return Err("인덱스 파일이 불완전합니다".into());
@@ -543,6 +724,13 @@ fn write_string(output: &mut impl Write, value: &str) -> Result<(), String> {
         .map_err(err)?;
     output.write_all(value.as_bytes()).map_err(err)
 }
+/// T's initialized bytes must match the serialized layout without padding.
+unsafe fn write_table<T>(output: &mut impl Write, table: &[T]) -> Result<(), String> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(table.as_ptr().cast::<u8>(), std::mem::size_of_val(table))
+    };
+    output.write_all(bytes).map_err(err)
+}
 fn write_strings(output: &mut impl Write, values: &[String]) -> Result<(), String> {
     output
         .write_all(&(values.len() as u32).to_le_bytes())
@@ -601,6 +789,82 @@ mod tests {
         assert_eq!(loaded.entry(0).size, Some(42));
         assert_eq!(loaded.skipped, 2);
         assert!(load(&path, &[PathBuf::from("D:\\")]).is_err());
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn name_references_require_a_validated_prefix() {
+        let mut index = fixture();
+        index.entries.records[0].0[0] = 1;
+        assert!(validate(&index).is_err());
+        index.entries.records[0].0[0] = u32::MAX;
+        assert!(validate(&index).is_err());
+        index.entries.records[0].0[0] = 0;
+        index.entries.names[4] = 0;
+        assert!(validate(&index).is_err());
+        index.entries.names[4] = 0xff;
+        assert!(validate(&index).is_err());
+    }
+    #[test]
+    fn parallel_validation_checks_late_names_and_rows() {
+        let mut index = fixture();
+        let entry = index.entry(0).to_owned();
+        for row in 0..66_000 {
+            index.entries.push(Entry {
+                name: format!("파일_{row}.txt"),
+                ..entry.clone()
+            });
+        }
+        index.entries.push(Entry {
+            name: "part/file".into(),
+            ..entry
+        });
+        validate(&index).unwrap();
+        assert_eq!(index.entries.names_have_separators.get(), Some(&true));
+        let last = index.entries.names.last_mut().unwrap();
+        let original = *last;
+        *last = 0; // A separator earlier in this name must not hide the NUL.
+        assert!(validate(&index).is_err());
+        *index.entries.names.last_mut().unwrap() = 0xff;
+        assert!(validate(&index).is_err());
+        *index.entries.names.last_mut().unwrap() = original;
+        index.entries.records.last_mut().unwrap().0[1] = u32::MAX;
+        assert!(validate(&index).is_err());
+    }
+    #[test]
+    fn sampled_record_offset_inside_a_name_cannot_split_the_pool() {
+        let mut index = fixture();
+        index.entries = EntryStore::default();
+        let sample = Entry {
+            name: "x".repeat(60),
+            parent: 0,
+            size: None,
+            created: None,
+            modified: None,
+            is_dir: false,
+        };
+        for i in 0..65_536 {
+            index.entries.push(Entry {
+                name: format!("{i:06}{}", sample.name),
+                ..sample.clone()
+            });
+        }
+        validate(&index).unwrap();
+        // The first 64-byte aligned point after the sampling threshold lands
+        // in the middle of a 70-byte record, not on its length prefix.
+        index.entries.records[0].0[0] = 256 * 1024;
+        assert!(validate(&index).is_err());
+    }
+    #[test]
+    fn bulk_read_rejects_a_short_file_after_the_buffered_prefix() {
+        let path = temp();
+        fs::write(&path, [19; 48]).unwrap();
+        let mut input = Input {
+            reader: BufReader::with_capacity(8, File::open(&path).unwrap()),
+            remaining: 400,
+        };
+        assert_eq!(input.bytes::<1>().unwrap(), [19]);
+        assert!(input.words::<7>(5).is_err());
+        drop(input);
         fs::remove_file(path).unwrap();
     }
     #[test]

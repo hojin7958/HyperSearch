@@ -11,13 +11,21 @@ pub struct FolderExclusions {
 }
 
 pub fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
-    let text = if let Some(tail) = text.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{tail}")
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
-    };
-    text.trim_end_matches('\\').to_owned()
+    normalized_key(&path.to_string_lossy())
+}
+
+fn normalized_key(path: &str) -> String {
+    let mut key = path.to_lowercase();
+    if key.contains('/') {
+        key = key.replace('/', "\\");
+    }
+    if key.starts_with(r"\\?\unc\") {
+        key.replace_range(..8, r"\\");
+    } else if key.starts_with(r"\\?\") {
+        key.drain(..4);
+    }
+    key.truncate(key.trim_end_matches('\\').len());
+    key
 }
 
 impl FolderExclusions {
@@ -80,24 +88,34 @@ impl FolderExclusions {
                 }
             }
             let mut names_by_parent = HashMap::new();
-            let blocked: Vec<bool> = index
-                .folders
-                .iter()
-                .enumerate()
-                .map(|(id, path)| {
-                    let key = path_key(Path::new(&path));
-                    if let Some(names) = excluded_names.get(key.as_str()) {
+            let mut path = String::new();
+            let mut ancestry = Vec::new();
+            let needs_filter: Vec<bool> = (0..index.folders.len())
+                .map(|id| {
+                    index.folders.write_path(id, &mut path, &mut ancestry);
+                    let key = normalized_key(&path);
+                    if self.matches_key(&key) {
+                        true
+                    } else if let Some(names) = excluded_names.get(key.as_str()) {
                         names_by_parent.insert(id as u32, names);
+                        true
+                    } else {
+                        false
                     }
-                    self.matches_key(&key)
                 })
                 .collect();
-            index.entries.retain(|entry| {
-                !blocked[entry.parent as usize]
-                    && !names_by_parent
+            if needs_filter.iter().any(|&needed| needed) {
+                index.entries.retain(|entry| {
+                    if !needs_filter[entry.parent as usize] {
+                        return true;
+                    }
+                    // Inside an excluded tree every row is removed. At its
+                    // immediate parent only the named child is removed.
+                    names_by_parent
                         .get(&entry.parent)
-                        .is_some_and(|names| names.contains(entry.name.to_lowercase().as_str()))
-            });
+                        .is_some_and(|names| !names.contains(entry.name.to_lowercase().as_str()))
+                });
+            }
         }
         index.excluded_folders = self.paths.clone();
         before - index.len()

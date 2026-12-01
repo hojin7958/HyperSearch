@@ -579,10 +579,15 @@ mod win {
         if current.is_empty() {
             return false;
         }
-        for entry in index.entries.iter() {
-            let Some(names) = current.get_mut(&entry.parent) else {
-                continue;
-            };
+        let mut rows = index.entries.matching_rows_in_folders(
+            index.folders.len(),
+            &current,
+            |entry, names| names.contains_key(entry.name.to_lowercase().as_str()),
+        );
+        rows.sort_unstable();
+        for row in rows {
+            let entry = index.entry(row);
+            let names = current.get_mut(&entry.parent).unwrap();
             let Some(value) = names.remove(entry.name.to_lowercase().as_str()) else {
                 continue;
             };
@@ -843,13 +848,12 @@ mod win {
                 }
             }
             let removes_directory = parents_found
-                && !recursive_names.is_empty()
-                && index.entries.iter().any(|e| {
-                    e.is_dir
-                        && recursive_names
-                            .get(&e.parent)
-                            .is_some_and(|set| set.contains(e.name.to_lowercase().as_str()))
-                });
+                && !index
+                    .entries
+                    .matching_rows_in_folders(index.folders.len(), &recursive_names, |e, names| {
+                        e.is_dir && names.contains(e.name.to_lowercase().as_str())
+                    })
+                    .is_empty();
             if parents_found && !removes_directory {
                 let addition_parents: Option<Vec<u32>> = additions
                     .iter()
@@ -860,11 +864,11 @@ mod win {
                     .collect();
                 if let Some(addition_parents) = addition_parents {
                     let mut updated = index;
-                    updated.entries.retain(|e| {
-                        !names
-                            .get(&e.parent)
-                            .is_some_and(|set| set.contains(e.name.to_lowercase().as_str()))
-                    });
+                    updated
+                        .entries
+                        .retain_in_folders(updated.folders.len(), &names, |e, names| {
+                            !names.contains(e.name.to_lowercase().as_str())
+                        });
                     for ((_, data, _), parent) in additions.into_iter().zip(addition_parents) {
                         let len = data
                             .cFileName

@@ -16,8 +16,10 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     mem::{size_of, zeroed},
+    ops::Range,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -97,6 +99,70 @@ fn normalized(path: &Path) -> String {
         .to_lowercase()
 }
 
+enum CachedSnapshot {
+    Local(Arc<SearchEngine>, bool),
+    Resident {
+        checkpoint: u128,
+        request_id: u128,
+        delta_stamp: Option<std::time::SystemTime>,
+        engine: Arc<SearchEngine>,
+    },
+    Waiting,
+}
+
+impl CachedSnapshot {
+    fn open(roots: &[PathBuf], exclusions: &[PathBuf]) -> Option<Self> {
+        if crate::resident::configured() {
+            if let Some((directory, manifest)) =
+                crate::resident::manifest().filter(|(_, m)| m.matches(roots, exclusions))
+            {
+                if let Ok(view) = crate::resident::load_view(&directory, &manifest, None) {
+                    return Some(Self::Resident {
+                        checkpoint: manifest.content_checkpoint(),
+                        request_id: view.request_id,
+                        delta_stamp: view.delta_stamp,
+                        engine: Arc::new(SearchEngine::new(Arc::new(view.index))),
+                    });
+                }
+            }
+            return Some(match cache::load(&cache_path(), roots) {
+                Ok(mut index) => {
+                    crate::exclusions::FolderExclusions::new(exclusions).apply(&mut index);
+                    Self::Local(Arc::new(SearchEngine::new(Arc::new(index))), false)
+                }
+                Err(_) => Self::Waiting,
+            });
+        }
+        cache::load_with_exclusions(&cache_path(), roots, exclusions)
+            .ok()
+            .map(|index| Self::Local(Arc::new(SearchEngine::new(Arc::new(index))), true))
+    }
+
+    fn into_event(self, generation: u64) -> AppEvent {
+        match self {
+            Self::Local(engine, cached) => AppEvent::Ready {
+                generation,
+                engine,
+                cached,
+            },
+            Self::Resident {
+                checkpoint,
+                request_id,
+                delta_stamp,
+                engine,
+            } => AppEvent::ResidentLoaded {
+                generation,
+                checkpoint,
+                request_id,
+                delta_stamp,
+                downloads: None,
+                result: Ok(engine),
+            },
+            Self::Waiting => AppEvent::ResidentWaiting { generation },
+        }
+    }
+}
+
 enum AppEvent {
     ResidentWaiting {
         generation: u64,
@@ -163,9 +229,102 @@ struct SearchRequest {
     options: SearchOptions,
     restore: Option<SavedView>,
 }
+
+fn search_worker(
+    settings: Settings,
+    cache_ready: Sender<Option<CachedSnapshot>>,
+    window_ready: Receiver<EventSender>,
+    requests: Receiver<SearchRequest>,
+) {
+    // With a saved query, restoring the edit control takes precedence over a
+    // short search. Opening every row takes longer and benefits from overlapping
+    // its cache read and sort with control creation.
+    let attached = if settings.query.is_empty() {
+        None
+    } else {
+        let Ok(events) = window_ready.recv() else {
+            return;
+        };
+        Some(events)
+    };
+    let snapshot = CachedSnapshot::open(&settings.roots, &settings.excluded_folders);
+    let engine = match &snapshot {
+        Some(CachedSnapshot::Local(engine, _) | CachedSnapshot::Resident { engine, .. }) => {
+            Some(engine.clone())
+        }
+        _ => None,
+    };
+    if cache_ready.send(snapshot).is_err() {
+        return;
+    }
+    let mut session = crate::engine::SearchSession::default();
+    let options = SearchOptions {
+        mode: input_mode(&settings.query, settings.mode == SearchMode::Regex),
+        ..options_from_settings(&settings)
+    };
+    // Build the actual saved result while Windows constructs the first window.
+    // Keep only a weak identity so a replaced index can be retired immediately.
+    let mut opening = engine.map(|engine| {
+        let result = session.search(&engine, &settings.query, &options);
+        (Arc::downgrade(&engine), result)
+    });
+    let Some(events) = attached.or_else(|| window_ready.recv().ok()) else {
+        return;
+    };
+    while let Ok(mut request) = requests.recv() {
+        while let Ok(newest) = requests.try_recv() {
+            request = newest;
+        }
+        let ready = opening.take().filter(|(engine, _)| {
+            engine.ptr_eq(&Arc::downgrade(&request.engine))
+                && settings.query == request.query
+                && options == request.options
+        });
+        let result = match ready {
+            Some((_, result)) => result,
+            None => session.search(&request.engine, &request.query, &request.options),
+        };
+        let mut restore = None;
+        let result = result.map(|r| {
+            restore = request
+                .restore
+                .as_ref()
+                .map(|view| view.locate(&request.engine, &r.rows));
+            (r.rows, r.elapsed_ms)
+        });
+        events.send(AppEvent::Search {
+            sequence: request.sequence,
+            revision: request.revision,
+            result,
+            restore,
+        });
+    }
+}
+
+fn input_mode(query: &str, regex: bool) -> SearchMode {
+    if regex {
+        SearchMode::Regex
+    } else if query.contains(['*', '?']) {
+        SearchMode::Wildcard
+    } else {
+        SearchMode::Plain
+    }
+}
+
+fn options_from_settings(settings: &Settings) -> SearchOptions {
+    SearchOptions {
+        mode: settings.mode,
+        match_path: settings.match_path,
+        case_sensitive: settings.case_sensitive,
+        kind: settings.kind,
+        sort: settings.sort,
+        descending: settings.descending,
+    }
+}
 struct PrepareRequest {
     generation: u64,
     search: SearchRequest,
+    previous: Option<(Arc<SearchEngine>, Arc<Vec<u32>>)>,
 }
 struct PreparedUpdate {
     generation: u64,
@@ -244,6 +403,141 @@ struct CachedRow {
     path: String,
     is_dir: bool,
 }
+// The list requests text separately for each subitem, then custom-draws the
+// first two. Reuse their UTF-16 text and matches as rows scroll or repaint.
+struct DisplayRow {
+    item: usize,
+    epoch: u64,
+    sequence: u64,
+    frozen: bool,
+    text: [Vec<u16>; 5],
+    matches: [Vec<Range<usize>>; 2],
+    labels: [RefCell<Option<CellTextLayout>>; 2],
+    icon: RowIcon,
+}
+struct CellTextLayout {
+    font: HFONT,
+    dpi: u32,
+    width: i32,
+    shortened: Option<Box<[u16]>>,
+    highlights: Box<[Range<i32>]>,
+    line_height: i32,
+}
+const LABEL_FLAGS: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+impl CellTextLayout {
+    unsafe fn first_paint(
+        dc: HDC,
+        label: RECT,
+        original: &[u16],
+        matches: &[Range<usize>],
+        font: HFONT,
+        dpi: u32,
+    ) -> Self {
+        let mut rendered = Vec::with_capacity(original.len() + 5);
+        rendered.extend_from_slice(original);
+        rendered.resize(original.len() + 5, 0);
+        let mut rect = label;
+        DrawTextExW(
+            dc,
+            rendered.as_mut_ptr(),
+            original.len() as i32,
+            &mut rect,
+            LABEL_FLAGS | DT_MODIFYSTRING,
+            null_mut(),
+        );
+        let length = rendered
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(rendered.len());
+        rendered.truncate(length);
+        let mut visible = original
+            .iter()
+            .zip(&rendered)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if length < original.len() && rendered.ends_with(&[46, 46, 46]) {
+            visible = visible.min(length.saturating_sub(3));
+        }
+        let mut metrics: TEXTMETRICW = zeroed();
+        let mut highlights = Vec::new();
+        if !matches.is_empty() {
+            GetTextMetricsW(dc, &mut metrics);
+            for span in matches {
+                let end = span.end.min(visible);
+                if span.start >= end {
+                    continue;
+                }
+                let mut start_size: SIZE = zeroed();
+                let mut end_size: SIZE = zeroed();
+                GetTextExtentPoint32W(dc, original.as_ptr(), span.start as i32, &mut start_size);
+                GetTextExtentPoint32W(dc, original.as_ptr(), end as i32, &mut end_size);
+                highlights.push(start_size.cx..end_size.cx);
+            }
+        }
+        Self {
+            font,
+            dpi,
+            width: label.right - label.left,
+            shortened: (rendered != original).then(|| rendered.into_boxed_slice()),
+            highlights: highlights.into_boxed_slice(),
+            line_height: metrics.tmHeight,
+        }
+    }
+    unsafe fn draw_highlights(&self, dc: HDC, label: RECT, text: &[u16], brush: HBRUSH) {
+        let top = label.top + (label.bottom - label.top - self.line_height) / 2;
+        for span in &self.highlights {
+            let highlight = RECT {
+                left: label.left + span.start,
+                top,
+                right: (label.left + span.end).min(label.right),
+                bottom: top + self.line_height,
+            };
+            let saved = SaveDC(dc);
+            IntersectClipRect(
+                dc,
+                highlight.left,
+                highlight.top,
+                highlight.right,
+                highlight.bottom,
+            );
+            SetDCBrushColor(dc, 0x005bd4ff);
+            FillRect(dc, &highlight, brush);
+            SetTextColor(dc, 0x00201c19);
+            let mut rect = label;
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut rect,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            RestoreDC(dc, saved);
+        }
+    }
+}
+enum RowIcon {
+    Shell(String),
+    Frozen(i32),
+}
+impl RowIcon {
+    fn index(&self, icons: &HashMap<String, i32>) -> i32 {
+        match self {
+            Self::Frozen(icon) => *icon,
+            Self::Shell(key) => {
+                let fallback = if key == "<folder>" {
+                    "<folder>"
+                } else {
+                    "<file>"
+                };
+                icons
+                    .get(key)
+                    .or_else(|| icons.get(fallback))
+                    .copied()
+                    .unwrap_or(0)
+            }
+        }
+    }
+}
 impl CachedRow {
     fn byte_len(&self) -> usize {
         self.path.capacity() + self.text.iter().map(String::capacity).sum::<usize>()
@@ -252,24 +546,27 @@ impl CachedRow {
         if row >= index.len() {
             return None;
         }
-        let entry = index.entry(row);
         Some(Self {
-            text: [
-                entry.name.to_string(),
-                index.parent_path(row),
-                if entry.is_dir {
-                    "—".into()
-                } else {
-                    format_size(entry.size)
-                },
-                format_date(entry.created),
-                format_date(entry.modified),
-            ],
+            text: row_text(index, row),
             icon: 0,
             path: index.full_path(row),
-            is_dir: entry.is_dir,
+            is_dir: index.entry(row).is_dir,
         })
     }
+}
+fn row_text(index: &Index, row: usize) -> [String; 5] {
+    let entry = index.entry(row);
+    [
+        entry.name.to_owned(),
+        index.folders.path(entry.parent as usize),
+        if entry.is_dir {
+            "—".into()
+        } else {
+            format_size(entry.size)
+        },
+        format_date(entry.created),
+        format_date(entry.modified),
+    ]
 }
 impl SavedView {
     fn same_selection(&self, other: &Self) -> bool {
@@ -289,6 +586,94 @@ impl SavedView {
             && old.descending == settings.descending
     }
     fn locate(&self, engine: &SearchEngine, rows: &[u32]) -> ViewPosition {
+        if rows.len() >= 16_384 && self.selection.len() <= 256 {
+            return self.locate_sparse(engine, rows);
+        }
+        self.locate_by_scan(engine, rows)
+    }
+    /// A small selection in a large sorted result usually touches only a few
+    /// folders. Resolve identities in those folders, then find their ranked
+    /// positions with the same comparator that produced this result.
+    fn locate_sparse(&self, engine: &SearchEngine, rows: &[u32]) -> ViewPosition {
+        #[derive(Default)]
+        struct Targets<'a> {
+            anchor: Option<&'a str>,
+            focus: Option<&'a str>,
+            mark: Option<&'a str>,
+            selection_parent: Option<&'a str>,
+        }
+        let index = engine.index();
+        let mut folders = HashMap::<u32, Targets>::new();
+        fn resolve<'a>(index: &Index, target: Option<&'a RowTarget>) -> Option<(u32, &'a str)> {
+            let target = target?;
+            index
+                .folders
+                .find_path(&target.parent)
+                .map(|id| (id, target.name.as_str()))
+        }
+        if let Some((id, name)) = resolve(index, self.anchor.as_ref()) {
+            folders.entry(id).or_default().anchor = Some(name);
+        }
+        if let Some((id, name)) = resolve(index, self.selected.as_ref()) {
+            folders.entry(id).or_default().focus = Some(name);
+        }
+        if let Some((id, name)) = resolve(index, self.selection_mark.as_ref()) {
+            folders.entry(id).or_default().mark = Some(name);
+        }
+        for parent in self.selection_parents.iter() {
+            if let Some(id) = index.folders.find_path(parent) {
+                folders.entry(id).or_default().selection_parent = Some(parent);
+            }
+        }
+        let (mut anchor, mut focus, mut mark) = (None, None, None);
+        let mut selection = Vec::with_capacity(self.selection.len());
+        let first =
+            |slot: &mut Option<usize>, pos| *slot = Some(slot.map_or(pos, |old| old.min(pos)));
+        index
+            .entries
+            .visit_folder_rows(index.folders.len(), &folders, |row, entry, targets| {
+                let is_anchor = targets.anchor == Some(entry.name);
+                let is_focus = targets.focus == Some(entry.name);
+                let is_mark = targets.mark == Some(entry.name);
+                let is_selected = targets.selection_parent.is_some_and(|parent| {
+                    self.selection
+                        .binary_search(&selection_identity(parent, entry.name))
+                        .is_ok()
+                });
+                if is_anchor || is_focus || is_mark || is_selected {
+                    if let Ok(pos) = rows.binary_search_by(|&candidate| {
+                        engine.compare_sparse_rows(
+                            candidate as usize,
+                            row,
+                            self.settings.sort,
+                            self.settings.descending,
+                        )
+                    }) {
+                        if is_anchor {
+                            first(&mut anchor, pos);
+                        }
+                        if is_focus {
+                            first(&mut focus, pos);
+                        }
+                        if is_mark {
+                            first(&mut mark, pos);
+                        }
+                        if is_selected {
+                            selection.push(pos);
+                        }
+                    }
+                }
+            });
+        selection.sort_unstable();
+        ViewPosition {
+            top: anchor.unwrap_or(self.top).min(rows.len().saturating_sub(1)),
+            row_height: self.row_height,
+            selected: focus,
+            selection_mark: mark,
+            selection,
+        }
+    }
+    fn locate_by_scan(&self, engine: &SearchEngine, rows: &[u32]) -> ViewPosition {
         let index = engine.index();
         let locate = |target: &Option<RowTarget>| {
             target.as_ref().and_then(|target| {
@@ -811,6 +1196,95 @@ struct WatcherHandle {
     stop: Sender<()>,
     ready: Arc<AtomicBool>,
 }
+
+// A service checkpoint can publish a new manifest or cumulative delta. Its
+// directory is watched non-recursively; the existing poll still reconciles
+// missed events and keeps hidden windows at their normal cadence.
+struct ResidentWatch {
+    dirty: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    wake_worker: SyncSender<()>,
+}
+impl ResidentWatch {
+    fn start(events: EventSender) -> Option<Self> {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (wake_worker, wait) = mpsc::sync_channel(1);
+        let changed = dirty.clone();
+        let cancel = stopped.clone();
+        let retry = wake_worker.clone();
+        std::thread::Builder::new()
+            .name("service-publications".into())
+            .spawn(move || {
+                let watch_stopped = cancel.clone();
+                let notify_ui = move || {
+                    if !events.stopped.load(Ordering::Acquire)
+                        && !watch_stopped.load(Ordering::Acquire)
+                        && !changed.swap(true, Ordering::AcqRel)
+                    {
+                        events.wake();
+                    }
+                };
+                while !cancel.load(Ordering::Acquire) {
+                    let watcher = crate::resident::current_directory().ok().and_then(|dir| {
+                        let notify_ui = notify_ui.clone();
+                        let retry = retry.clone();
+                        let mut watcher =
+                            notify::recommended_watcher(move |event: notify::Result<Event>| {
+                                match event {
+                                    Ok(event)
+                                        if matches!(
+                                            event.kind,
+                                            EventKind::Create(_)
+                                                | EventKind::Modify(_)
+                                                | EventKind::Remove(_)
+                                        ) && event.paths.iter().any(|p| {
+                                            p.file_name().and_then(|n| n.to_str()).is_some_and(
+                                                |name| {
+                                                    name.eq_ignore_ascii_case("current.json")
+                                                        || name.eq_ignore_ascii_case("changes.json")
+                                                },
+                                            )
+                                        }) =>
+                                    {
+                                        notify_ui()
+                                    }
+                                    Err(_) => {
+                                        let _ = retry.try_send(());
+                                    }
+                                    _ => {}
+                                }
+                            })
+                            .ok()?;
+                        watcher.watch(&dir, RecursiveMode::NonRecursive).ok()?;
+                        Some(watcher)
+                    });
+                    // Reopen after errors or directory replacement. Reconcile
+                    // once after each attachment, including the registration gap.
+                    let delay = if watcher.is_some() {
+                        notify_ui();
+                        Duration::from_secs(300)
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    let _ = wait.recv_timeout(delay);
+                    drop(watcher);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            dirty,
+            stopped,
+            wake_worker,
+        })
+    }
+}
+impl Drop for ResidentWatch {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.wake_worker.try_send(());
+    }
+}
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
         let _ = self.stop.send(());
@@ -936,6 +1410,7 @@ struct App {
     full_recovery: bool,
     recovery_label: &'static str,
     resident_active: bool,
+    resident_watch: Option<ResidentWatch>,
     downloads: Option<crate::downloads::DownloadFolder>,
     displayed_downloads: Option<Arc<crate::downloads::Listing>>,
     service_read_deferred: bool,
@@ -948,6 +1423,7 @@ struct App {
     accessibility: Option<crate::accessibility::Accessibility>,
     accessibility_epoch: u64,
     rows_revision: u64,
+    rows_sequence: Option<u64>,
     list_frozen: bool,
     saved_view: Option<SavedView>,
     display_total: usize,
@@ -960,6 +1436,7 @@ struct App {
     discard_cache_on_exit: bool,
     refresh_after_operation: Option<bool>,
     frozen_copies: FrozenCopies,
+    display_rows: [Option<Rc<DisplayRow>>; 128],
     sequence: u64,
     revision: u64,
     generation: u64,
@@ -978,6 +1455,7 @@ struct App {
     pending_icons: HashSet<String>,
     icon_list: isize,
     initializing: bool,
+    opening_cache: Option<Receiver<Option<CachedSnapshot>>>,
     rename_target: Option<String>,
 }
 
@@ -989,6 +1467,16 @@ unsafe fn dialog_key_message(window: HWND, msg: &MSG) -> bool {
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
+    // The initial snapshot is read-only and predates this process. Open it
+    // alongside Win32/COM initialization, then publish after the watcher is ready.
+    let (cache_ready, opening_cache) = mpsc::channel();
+    let (window_ready, window) = mpsc::channel();
+    let (search_tx, requests) = mpsc::channel();
+    let opening_settings = settings.clone();
+    std::thread::Builder::new()
+        .name("search".into())
+        .spawn(move || search_worker(opening_settings, cache_ready, window, requests))
+        .map_err(|e| e.to_string())?;
     unsafe {
         struct ComGuard(bool);
         impl Drop for ComGuard {
@@ -1028,7 +1516,6 @@ pub fn run(settings: Settings) -> Result<(), String> {
             RegisterClassW(&class);
         }
         let (tx, rx) = mpsc::sync_channel(4);
-        let (search_tx, _) = mpsc::channel();
         let (prepare_tx, _) = mpsc::channel();
         let (icon_tx, _) = mpsc::sync_channel(64);
         let (cache_tx, _) = mpsc::channel();
@@ -1085,6 +1572,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             full_recovery: false,
             recovery_label: "변경분 반영 중",
             resident_active: false,
+            resident_watch: None,
             downloads: None,
             displayed_downloads: None,
             service_read_deferred: false,
@@ -1097,6 +1585,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             accessibility: None,
             accessibility_epoch: 0,
             rows_revision: 0,
+            rows_sequence: None,
             list_frozen: false,
             saved_view: None,
             display_total: 0,
@@ -1109,6 +1598,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             discard_cache_on_exit: false,
             refresh_after_operation: None,
             frozen_copies: FrozenCopies::default(),
+            display_rows: [const { None }; 128],
             sequence: 0,
             revision: 0,
             generation: 0,
@@ -1127,6 +1617,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             pending_icons: HashSet::new(),
             icon_list: 0,
             initializing: true,
+            opening_cache: Some(opening_cache),
             rename_target: None,
         });
         let hwnd = CreateWindowExW(
@@ -1159,6 +1650,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             platform::app_icon(false) as isize,
         );
         app.events.hwnd = hwnd as isize;
+        let _ = window_ready.send(app.events.clone());
         app.initialize();
         ShowWindow(
             hwnd,
@@ -1168,7 +1660,6 @@ pub fn run(settings: Settings) -> Result<(), String> {
                 SW_SHOW
             },
         );
-        UpdateWindow(hwnd);
         SetFocus(app.query);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1198,6 +1689,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         app.cancel.store(true, Ordering::Relaxed);
         app.watcher = None;
         app.downloads = None;
+        app.resident_watch = None;
         let _ = app.settings.save();
         if app.cache_dirty {
             if let Some(engine) = &app.engine {
@@ -1293,6 +1785,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         WM_NOTIFY => app.notify(l),
+        WM_TIMECHANGE | WM_SETTINGCHANGE | WM_FONTCHANGE | WM_DISPLAYCHANGE => {
+            app.display_rows.fill(None);
+            DefWindowProcW(hwnd, message, w, l)
+        }
         WM_CLOSE => {
             app.hide();
             0
@@ -1637,11 +2133,11 @@ impl App {
             &dark as *const _ as _,
             size_of::<i32>() as u32,
         );
-        self.icon_for("", true);
         self.sort_indicator();
         self.layout();
     }
     unsafe fn install_font(&mut self) {
+        self.display_rows.fill(None);
         let dpi = GetDpiForWindow(self.hwnd).max(96);
         let height = -(self.settings.font_size * dpi as f32 / 72.0).round() as i32;
         let font = CreateFontW(
@@ -1870,36 +2366,6 @@ impl App {
             self.pending_icons.insert(key.into());
             let _ = self.icon_tx.try_send(key.into());
         }
-        let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
-        self.search_tx = search_tx;
-        let tx = self.events.clone();
-        std::thread::Builder::new()
-            .name("search".into())
-            .spawn(move || {
-                let mut session = crate::engine::SearchSession::default();
-                while let Ok(mut request) = search_rx.recv() {
-                    while let Ok(newest) = search_rx.try_recv() {
-                        request = newest;
-                    }
-                    let mut restore = None;
-                    let result = session
-                        .search(&request.engine, &request.query, &request.options)
-                        .map(|r| {
-                            restore = request
-                                .restore
-                                .as_ref()
-                                .map(|view| view.locate(&request.engine, &r.rows));
-                            (r.rows, r.elapsed_ms)
-                        });
-                    tx.send(AppEvent::Search {
-                        sequence: request.sequence,
-                        revision: request.revision,
-                        result,
-                        restore,
-                    });
-                }
-            })
-            .expect("search worker");
         let (prepare_tx, prepare_rx) = mpsc::channel::<PrepareRequest>();
         self.prepare_tx = prepare_tx;
         let tx = self.events.clone();
@@ -1915,15 +2381,26 @@ impl App {
                     let search = request.search;
                     let mut restore = None;
                     let result = background_work(|| {
-                        session
-                            .search(&search.engine, &search.query, &search.options)
-                            .map(|r| {
-                                restore = search
-                                    .restore
-                                    .as_ref()
-                                    .map(|view| view.locate(&search.engine, &r.rows));
-                                (r.rows, r.elapsed_ms)
-                            })
+                        let updated = match &request.previous {
+                            Some((engine, rows)) => search.engine.search_after_update(
+                                engine,
+                                rows,
+                                &search.query,
+                                &search.options,
+                            )?,
+                            None => None,
+                        };
+                        let result = match updated {
+                            Some(updated) => updated,
+                            None => {
+                                session.search(&search.engine, &search.query, &search.options)?
+                            }
+                        };
+                        restore = search
+                            .restore
+                            .as_ref()
+                            .map(|view| view.locate(&search.engine, &result.rows));
+                        Ok((result.rows, result.elapsed_ms))
                     });
                     tx.send(AppEvent::Prepared(Box::new(PreparedUpdate {
                         generation: request.generation,
@@ -1951,6 +2428,10 @@ impl App {
                 });
             })
             .ok();
+        // The tray registers with Explorer on its own thread. Start opening
+        // the index while it does so; queued results are delivered once the
+        // window starts its message loop.
+        self.start_scan(true, false);
         match Shell::new_native(self.hwnd as isize, SHELL_EVENT, &self.settings.hotkey) {
             Ok(shell) => {
                 if let Some(error) = &shell.hotkey_error {
@@ -1964,7 +2445,6 @@ impl App {
         if self.settings.check_updates_on_startup {
             SetTimer(self.hwnd, RELEASE_TIMER, 5000, None);
         }
-        self.start_scan(true, false);
         self.schedule_resident_poll();
         self.update_status();
     }
@@ -2039,6 +2519,7 @@ impl App {
         let tx = self.events.clone();
         let cache_writer = self.cache_tx.clone();
         let watcher_ready = self.watcher.as_ref().map(|watcher| watcher.ready.clone());
+        let opening_cache = self.opening_cache.take();
         std::thread::Builder::new()
             .name("indexing".into())
             .spawn(move || {
@@ -2050,47 +2531,12 @@ impl App {
                     return;
                 }
                 if use_cache && flush_cache_before_fast(&cache_writer, &cancel).is_ok() {
-                    if crate::resident::configured() {
-                        let service_index = crate::resident::manifest()
-                            .filter(|(_, m)| m.matches(&roots, &excluded_folders))
-                            .and_then(|(directory, m)| {
-                                crate::resident::load_view(&directory, &m, None)
-                                    .ok()
-                                    .map(|view| (m.content_checkpoint(), view))
-                            });
-                        if let Some((checkpoint, view)) = service_index {
-                            tx.send(AppEvent::ResidentLoaded {
-                                generation,
-                                checkpoint,
-                                request_id: view.request_id,
-                                delta_stamp: view.delta_stamp,
-                                downloads: None,
-                                result: Ok(Arc::new(SearchEngine::new(Arc::new(view.index)))),
-                            });
-                            return;
-                        }
-                        if let Ok(mut index) = cache::load(&cache_path(), &roots) {
-                            crate::exclusions::FolderExclusions::new(&excluded_folders)
-                                .apply(&mut index);
-                            tx.send(AppEvent::Ready {
-                                generation,
-                                engine: Arc::new(SearchEngine::new(Arc::new(index))),
-                                cached: false,
-                            });
-                        } else {
-                            tx.send(AppEvent::ResidentWaiting { generation });
-                        }
-                        return;
-                    }
-                    if let Ok(index) =
-                        cache::load_with_exclusions(&cache_path(), &roots, &excluded_folders)
-                    {
-                        let engine = Arc::new(SearchEngine::new(Arc::new(index)));
-                        tx.send(AppEvent::Ready {
-                            generation,
-                            engine,
-                            cached: true,
-                        });
+                    let snapshot = match opening_cache.and_then(|ready| ready.recv().ok()) {
+                        Some(snapshot) => snapshot,
+                        None => CachedSnapshot::open(&roots, &excluded_folders),
+                    };
+                    if let Some(snapshot) = snapshot {
+                        tx.send(snapshot.into_event(generation));
                         return;
                     }
                 }
@@ -2212,13 +2658,10 @@ impl App {
         self.settings.query = control_text(self.query);
         self.settings.match_path = SendMessageW(self.path, BM_GETCHECK, 0, 0) != 0;
         self.settings.case_sensitive = SendMessageW(self.case, BM_GETCHECK, 0, 0) != 0;
-        self.settings.mode = if SendMessageW(self.regex, BM_GETCHECK, 0, 0) != 0 {
-            SearchMode::Regex
-        } else if self.settings.query.contains(['*', '?']) {
-            SearchMode::Wildcard
-        } else {
-            SearchMode::Plain
-        };
+        self.settings.mode = input_mode(
+            &self.settings.query,
+            SendMessageW(self.regex, BM_GETCHECK, 0, 0) != 0,
+        );
         self.settings.kind = match SendMessageW(self.kind, CB_GETCURSEL, 0, 0) {
             1 => EntryKind::Files,
             2 => EntryKind::Folders,
@@ -2236,14 +2679,7 @@ impl App {
         };
         self.searching = true;
         self.notice.clear();
-        let options = SearchOptions {
-            mode: self.settings.mode,
-            match_path: self.settings.match_path,
-            case_sensitive: self.settings.case_sensitive,
-            kind: self.settings.kind,
-            sort: self.settings.sort,
-            descending: self.settings.descending,
-        };
+        let options = self.search_options();
         let _ = self.search_tx.send(SearchRequest {
             sequence: self.sequence,
             revision: self.revision,
@@ -2261,14 +2697,7 @@ impl App {
         }
     }
     fn search_options(&self) -> SearchOptions {
-        SearchOptions {
-            mode: self.settings.mode,
-            match_path: self.settings.match_path,
-            case_sensitive: self.settings.case_sensitive,
-            kind: self.settings.kind,
-            sort: self.settings.sort,
-            descending: self.settings.descending,
-        }
+        options_from_settings(&self.settings)
     }
     unsafe fn capture_view(&self) -> Option<SavedView> {
         let engine = self.engine.as_ref()?;
@@ -2328,6 +2757,11 @@ impl App {
         self.prepared_update = None;
         let _ = self.prepare_tx.send(PrepareRequest {
             generation: self.generation,
+            previous: self
+                .engine
+                .as_ref()
+                .filter(|_| self.rows_current() && self.rows_sequence == Some(self.sequence))
+                .map(|engine| (engine.clone(), self.rows.clone())),
             search: SearchRequest {
                 sequence: self.sequence,
                 revision: self.revision,
@@ -2383,6 +2817,7 @@ impl App {
         }
         // Old searches, scrolling and file actions stayed live throughout the
         // scan AND the replacement search. Publish matching IDs and rows together.
+        let completed = prepared.result.is_ok();
         let (rows, elapsed) = match prepared.result {
             Ok(result) => result,
             Err(error) => {
@@ -2398,6 +2833,7 @@ impl App {
         self.revision += 1;
         self.rows_revision = self.revision;
         self.sequence += 1;
+        self.rows_sequence = completed.then_some(self.sequence);
         self.searching = false;
         self.updating = false;
         self.elapsed = elapsed;
@@ -2553,6 +2989,7 @@ impl App {
                     restore,
                 } if sequence == self.sequence && revision == self.revision => {
                     self.searching = false;
+                    self.rows_sequence = result.is_ok().then_some(sequence);
                     SendMessageW(self.list, WM_SETREDRAW, 0, 0);
                     match result {
                         Ok((rows, elapsed)) => {
@@ -2651,12 +3088,38 @@ impl App {
                     self.pending_icons.remove(&key);
                     if self.icons.len() < 2048 {
                         self.icons.insert(key, icon);
+                        // Fast scrolling can fill the bounded Shell queue.
+                        // Retry only rows whose request did not fit.
+                        for row in self.display_rows.iter().flatten() {
+                            if let RowIcon::Shell(key) = &row.icon {
+                                if !self.icons.contains_key(key)
+                                    && !self.pending_icons.contains(key)
+                                {
+                                    if self.icon_tx.try_send(key.clone()).is_err() {
+                                        break;
+                                    }
+                                    self.pending_icons.insert(key.clone());
+                                }
+                            }
+                        }
                     }
                     if images != 0 && self.icon_list == 0 {
                         self.icon_list = images;
                         SendMessageW(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images);
                     }
-                    RedrawWindow(self.list, null(), null_mut(), RDW_INVALIDATE);
+                    // Only the icon in the name column changed. Keep formatted
+                    // dates, paths and match spans for rows already on screen.
+                    let mut column: RECT = zeroed();
+                    let header = SendMessageW(self.list, LVM_GETHEADER, 0, 0) as HWND;
+                    if SendMessageW(header, HDM_GETITEMRECT, 0, &mut column as *mut _ as isize) != 0
+                    {
+                        MapWindowPoints(header, self.list, (&mut column as *mut RECT).cast(), 2);
+                        let mut client: RECT = zeroed();
+                        GetClientRect(self.list, &mut client);
+                        column.top = client.top;
+                        column.bottom = client.bottom;
+                        InvalidateRect(self.list, &column, 0);
+                    }
                 }
                 AppEvent::Deleted { paths, result } => {
                     self.file_operation_in_progress = false;
@@ -2786,6 +3249,16 @@ impl App {
             }
         }
         self.finish_file_refresh();
+        if self
+            .resident_watch
+            .as_ref()
+            .is_some_and(|w| w.dirty.load(Ordering::Acquire))
+            && self.can_read_resident()
+            && IsWindowVisible(self.hwnd) != 0
+            && IsIconic(self.hwnd) == 0
+        {
+            self.poll_resident();
+        }
     }
     unsafe fn finish_file_refresh(&mut self) {
         if self.file_operation_in_progress || self.indexing || self.updating || self.list_frozen {
@@ -2892,7 +3365,7 @@ impl App {
         });
         self.display_total = engine.index().len();
         for row in copies.paths.values_mut() {
-            row.icon = self.icon_for(&row.text[0], row.is_dir);
+            row.icon = self.row_icon(&row.text[0], row.is_dir).index(&self.icons);
         }
         self.frozen_copies = copies;
         self.list_frozen = true;
@@ -3008,6 +3481,7 @@ impl App {
         }
         if self.engine.is_none() || self.rows_revision != self.revision {
             self.rows = Arc::new(Vec::new());
+            self.rows_sequence = None;
             self.accessibility_epoch += 1;
             self.rows_revision = self.revision;
             SendMessageW(
@@ -3104,6 +3578,9 @@ impl App {
             .expect("update worker");
     }
     fn watch_downloads(&mut self) {
+        if self.resident_watch.is_none() {
+            self.resident_watch = ResidentWatch::start(self.events.clone());
+        }
         let hwnd = self.hwnd as isize;
         self.displayed_downloads = None;
         self.service_read_deferred = false;
@@ -3121,7 +3598,18 @@ impl App {
         };
         SetTimer(self.hwnd, RESIDENT_TIMER, interval, None);
     }
+    fn can_read_resident(&self) -> bool {
+        !self.indexing
+            && !self.updating
+            && !self.resident_loading
+            && !self.file_operation_in_progress
+    }
     unsafe fn poll_resident(&mut self) {
+        if self.can_read_resident() {
+            if let Some(watcher) = &self.resident_watch {
+                watcher.dirty.store(false, Ordering::Release);
+            }
+        }
         if !crate::resident::enabled_for_process() {
             return;
         }
@@ -3151,11 +3639,7 @@ impl App {
             crate::resident::viewing();
             self.resident_request_at = Instant::now();
         }
-        if self.indexing
-            || self.updating
-            || self.resident_loading
-            || self.file_operation_in_progress
-        {
+        if !self.can_read_resident() {
             return;
         }
         let Some((directory, manifest)) = crate::resident::manifest() else {
@@ -3200,10 +3684,18 @@ impl App {
             .flatten();
         let displayed_stamp = self.resident_delta_stamp;
         let request_barrier = self.resident_request_barrier;
+        let visible_delta =
+            previous.is_some() && IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
         std::thread::Builder::new()
             .name("resident-snapshot".into())
             .spawn(move || {
-                background_priority();
+                // A visible window is waiting on this delta. Background-mode
+                // I/O can stall it behind an unrelated build or file transfer.
+                if visible_delta {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                } else {
+                    background_priority();
+                }
                 let loaded = if let Some(engine) = previous
                     .as_ref()
                     .filter(|_| folder_first || !service_changed)
@@ -3303,6 +3795,50 @@ impl App {
             _ => {}
         }
     }
+    fn display_row(&mut self, item: usize) -> Option<Rc<DisplayRow>> {
+        if !self.list_frozen && !self.rows_current() {
+            return None;
+        }
+        let slot = item % self.display_rows.len();
+        if let Some(row) = &self.display_rows[slot] {
+            if row.item == item
+                && row.epoch == self.accessibility_epoch
+                && row.sequence == self.sequence
+                && row.frozen == self.list_frozen
+            {
+                return Some(Rc::clone(row));
+            }
+        }
+        let (text, icon) = if self.list_frozen {
+            let row = self.frozen_copies.paths.get(&item)?;
+            (row.text.clone(), RowIcon::Frozen(row.icon))
+        } else {
+            let row = *self.rows.get(item)? as usize;
+            let index = self.engine.as_ref()?.index();
+            if row >= index.len() {
+                return None;
+            }
+            let text = row_text(index, row);
+            let dir = index.entry(row).is_dir;
+            let icon = self.row_icon(&text[0], dir);
+            (text, icon)
+        };
+        let matches = self
+            .highlighter
+            .row_spans(&text[0], &text[1], self.settings.match_path);
+        let row = Rc::new(DisplayRow {
+            item,
+            epoch: self.accessibility_epoch,
+            sequence: self.sequence,
+            frozen: self.list_frozen,
+            text: text.map(|value| value.encode_utf16().collect()),
+            matches,
+            labels: Default::default(),
+            icon,
+        });
+        self.display_rows[slot] = Some(Rc::clone(&row));
+        Some(row)
+    }
     unsafe fn notify(&mut self, l: LPARAM) -> LRESULT {
         let header = &*(l as *const NMHDR);
         if header.code == HDN_ENDTRACKW {
@@ -3313,56 +3849,17 @@ impl App {
         }
         match header.code {
             LVN_GETDISPINFOW => {
-                if self.list_frozen {
-                    let display = &mut *(l as *mut NMLVDISPINFOW);
-                    let cached = self.frozen_copies.paths.get(&(display.item.iItem as usize));
-                    if display.item.mask & LVIF_TEXT != 0 {
-                        let text = cached
-                            .and_then(|row| row.text.get(display.item.iSubItem as usize))
-                            .map_or("", String::as_str);
-                        write_text(display.item.pszText, display.item.cchTextMax, text);
-                    }
-                    if display.item.mask & LVIF_IMAGE != 0 {
-                        display.item.iImage = cached.map_or(0, |row| row.icon);
-                    }
-                    return 0;
-                }
-                if !self.rows_current() {
-                    return 0;
-                }
                 let display = &mut *(l as *mut NMLVDISPINFOW);
-                let Some(&row) = self.rows.get(display.item.iItem as usize) else {
-                    return 0;
-                };
-                let Some(engine) = &self.engine else {
-                    return 0;
-                };
-                let index = engine.index();
-                if row as usize >= index.len() {
-                    return 0;
-                }
-                let entry = index.entry(row as usize);
+                let row = self.display_row(display.item.iItem as usize);
                 if display.item.mask & LVIF_TEXT != 0 {
-                    let text = match display.item.iSubItem {
-                        0 => entry.name.to_string(),
-                        1 => index.parent_path(row as usize),
-                        2 => {
-                            if entry.is_dir {
-                                "—".into()
-                            } else {
-                                format_size(entry.size)
-                            }
-                        }
-                        3 => format_date(entry.created),
-                        4 => format_date(entry.modified),
-                        _ => String::new(),
-                    };
-                    write_text(display.item.pszText, display.item.cchTextMax, &text);
+                    let text = row
+                        .as_ref()
+                        .and_then(|row| row.text.get(display.item.iSubItem as usize))
+                        .map_or(&[][..], Vec::as_slice);
+                    write_text(display.item.pszText, display.item.cchTextMax, text);
                 }
                 if display.item.mask & LVIF_IMAGE != 0 {
-                    let name = entry.name.to_string();
-                    let dir = entry.is_dir;
-                    display.item.iImage = self.icon_for(&name, dir);
+                    display.item.iImage = row.map_or(0, |row| row.icon.index(&self.icons));
                 }
                 0
             }
@@ -3489,45 +3986,8 @@ impl App {
     unsafe fn draw_search_cell(&mut self, draw: &NMLVCUSTOMDRAW) {
         let item = draw.nmcd.dwItemSpec;
         let column = draw.iSubItem as usize;
-        let (text, icon, name, parent) = if self.list_frozen {
-            let Some(row) = self.frozen_copies.paths.get(&item) else {
-                return;
-            };
-            (
-                row.text[column].clone(),
-                row.icon,
-                row.text[0].clone(),
-                row.text[1].clone(),
-            )
-        } else {
-            let Some(&row) = self.rows.get(item) else {
-                return;
-            };
-            let Some(engine) = &self.engine else {
-                return;
-            };
-            if self.rows_revision != self.revision || row as usize >= engine.index().len() {
-                return;
-            }
-            let entry = engine.index().entry(row as usize);
-            let text = if column == 0 {
-                entry.name.to_owned()
-            } else {
-                engine.index().parent_path(row as usize)
-            };
-            let name = entry.name.to_owned();
-            let dir = entry.is_dir;
-            let parent = engine.index().parent_path(row as usize);
-            (
-                text,
-                if column == 0 {
-                    self.icon_for(&name, dir)
-                } else {
-                    0
-                },
-                name,
-                parent,
-            )
+        let Some(row) = self.display_row(item) else {
+            return;
         };
         let dc = draw.nmcd.hdc;
         let saved = SaveDC(dc);
@@ -3559,13 +4019,14 @@ impl App {
         } else {
             0x003b3028
         };
-        let brush = CreateSolidBrush(background);
+        let brush = GetStockObject(DC_BRUSH) as HBRUSH;
+        SetDCBrushColor(dc, background);
         FillRect(dc, &cell, brush);
-        DeleteObject(brush);
         SelectObject(dc, self.font);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, FG);
-        let pad = (6 * GetDpiForWindow(self.list).max(96) / 96) as i32;
+        let dpi = GetDpiForWindow(self.list).max(96);
+        let pad = (6 * dpi / 96) as i32;
         let mut label = cell;
         if column == 0 {
             let mut icon_rect = RECT {
@@ -3584,7 +4045,7 @@ impl App {
                 ImageList_GetIconSize(self.icon_list as _, &mut cx, &mut cy);
                 ImageList_Draw(
                     self.icon_list as _,
-                    icon,
+                    row.icon.index(&self.icons),
                     dc,
                     icon_rect.left,
                     cell.top + (cell.bottom - cell.top - cy) / 2,
@@ -3600,77 +4061,51 @@ impl App {
             RestoreDC(dc, saved);
             return;
         }
-        let original: Vec<u16> = text.encode_utf16().collect();
-        let mut rendered = original.clone();
-        rendered.resize(original.len() + 5, 0);
-        let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_MODIFYSTRING;
-        let mut rect = label;
-        DrawTextExW(
-            dc,
-            rendered.as_mut_ptr(),
-            original.len() as i32,
-            &mut rect,
-            flags,
-            null_mut(),
-        );
-        let length = rendered
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(rendered.len());
-        let mut visible = original
-            .iter()
-            .zip(&rendered[..length])
-            .take_while(|(a, b)| a == b)
-            .count();
-        if length < original.len() && rendered[..length].ends_with(&[46, 46, 46]) {
-            visible = visible.min(length.saturating_sub(3));
-        }
-        let mut metrics: TEXTMETRICW = zeroed();
-        GetTextMetricsW(dc, &mut metrics);
-        for span in self
-            .highlighter
-            .cell_spans(&name, &parent, self.settings.match_path, column)
-        {
-            let end = span.end.min(visible);
-            if span.start >= end {
-                continue;
-            }
-            let mut start_size: SIZE = zeroed();
-            let mut end_size: SIZE = zeroed();
-            GetTextExtentPoint32W(dc, original.as_ptr(), span.start as i32, &mut start_size);
-            GetTextExtentPoint32W(dc, original.as_ptr(), end as i32, &mut end_size);
-            let top = label.top + (label.bottom - label.top - metrics.tmHeight) / 2;
-            let highlight = RECT {
-                left: label.left + start_size.cx,
-                top,
-                right: (label.left + end_size.cx).min(label.right),
-                bottom: top + metrics.tmHeight,
-            };
-            let region_saved = SaveDC(dc);
-            IntersectClipRect(
-                dc,
-                highlight.left,
-                highlight.top,
-                highlight.right,
-                highlight.bottom,
-            );
-            let mark = CreateSolidBrush(0x005bd4ff);
-            FillRect(dc, &highlight, mark);
-            DeleteObject(mark);
-            SetTextColor(dc, 0x00201c19);
-            let mut rect = label;
+        let original = &row.text[column];
+        let matches = &row.matches[column];
+        if matches.is_empty() && (original.len() < 48 || original.contains(&0)) {
             DrawTextW(
                 dc,
-                rendered.as_ptr(),
-                length as i32,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                original.as_ptr(),
+                original.len() as i32,
+                &mut label,
+                LABEL_FLAGS,
             );
-            RestoreDC(dc, region_saved);
+        } else {
+            let mut cell_layout = row.labels[column].borrow_mut();
+            if let Some(layout) = cell_layout.as_ref().filter(|layout| {
+                layout.width == label.right - label.left
+                    && layout.font == self.font
+                    && layout.dpi == dpi
+            }) {
+                let text = layout.shortened.as_deref().unwrap_or(original);
+                DrawTextW(
+                    dc,
+                    text.as_ptr(),
+                    text.len() as i32,
+                    &mut label,
+                    LABEL_FLAGS,
+                );
+                layout.draw_highlights(dc, label, text, brush);
+            } else {
+                let layout =
+                    CellTextLayout::first_paint(dc, label, original, matches, self.font, dpi);
+                layout.draw_highlights(
+                    dc,
+                    label,
+                    layout.shortened.as_deref().unwrap_or(original),
+                    brush,
+                );
+                // Two labels per visible row, 128 cached rows. At most 8 MiB
+                // of extra UTF-16 text and glyph extents across the ring.
+                let bytes = layout.shortened.as_deref().map_or(0, std::mem::size_of_val)
+                    + std::mem::size_of_val(&*layout.highlights);
+                *cell_layout = (bytes <= 32 * 1024).then_some(layout);
+            }
         }
         RestoreDC(dc, saved);
     }
-    unsafe fn icon_for(&mut self, name: &str, dir: bool) -> i32 {
+    fn row_icon(&mut self, name: &str, dir: bool) -> RowIcon {
         let key = if dir {
             "<folder>".into()
         } else {
@@ -3679,21 +4114,16 @@ impl App {
                 .map(|ext| format!(".{}", ext.to_string_lossy().to_lowercase()))
                 .unwrap_or_else(|| "<file>".into())
         };
-        if let Some(&icon) = self.icons.get(&key) {
-            return icon;
-        }
         // Shell providers and Office icon handlers can load DLLs or touch disk.
         // Never invoke them in owner-data callbacks or while painting a frame.
         if self.icons.len() < 2048
+            && !self.icons.contains_key(&key)
             && !self.pending_icons.contains(&key)
             && self.icon_tx.try_send(key.clone()).is_ok()
         {
-            self.pending_icons.insert(key);
+            self.pending_icons.insert(key.clone());
         }
-        self.icons
-            .get(if dir { "<folder>" } else { "<file>" })
-            .copied()
-            .unwrap_or(0)
+        RowIcon::Shell(key)
     }
     unsafe fn sort_indicator(&self) {
         let header = SendMessageW(self.list, LVM_GETHEADER, 0, 0) as HWND;
@@ -5402,18 +5832,12 @@ unsafe fn control_text(hwnd: HWND) -> String {
     let read = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
     String::from_utf16_lossy(&text[..read])
 }
-unsafe fn write_text(buffer: *mut u16, capacity: i32, text: &str) {
+unsafe fn write_text(buffer: *mut u16, capacity: i32, text: &[u16]) {
     if buffer.is_null() || capacity <= 0 {
         return;
     }
-    let mut written = 0;
-    for ch in text
-        .encode_utf16()
-        .take(capacity.saturating_sub(1) as usize)
-    {
-        *buffer.add(written) = ch;
-        written += 1;
-    }
+    let written = text.len().min(capacity as usize - 1);
+    std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, written);
     *buffer.add(written) = 0;
 }
 pub(crate) fn format_size(value: Option<u64>) -> String {
@@ -6110,6 +6534,46 @@ mod watcher_tests {
         view.selection = selection.into();
         view.selection_parents = vec![r"C:\A".into(), r"C:\B".into()].into();
         assert_eq!(view.locate(&engine, &[1, 2, 0]).selection, vec![1, 2]);
+    }
+    #[test]
+    fn sparse_view_restoration_preserves_duplicate_identity_positions_and_filtered_results() {
+        let (original, mut view) = restored_view_fixture();
+        let mut index = original.index().as_ref().clone();
+        let duplicate = index.entry(2).to_owned();
+        index.entries.push(duplicate.clone());
+        index.entries.push(crate::model::Entry {
+            name: "REPORT.txt".into(),
+            ..duplicate
+        });
+        let engine = SearchEngine::new(Arc::new(index));
+        view.anchor.as_mut().unwrap().parent = "c:/b/".into();
+        let mut selected = vec![
+            selection_identity(r"C:\A", "report.txt"),
+            selection_identity(r"C:\B", "report.txt"),
+        ];
+        selected.sort_unstable();
+        view.selection = selected.into();
+        view.selection_parents = vec![r"C:\A".into(), r"C:\B".into()].into();
+        for descending in [true, false] {
+            view.settings.descending = descending;
+            let options = SearchOptions {
+                sort: view.settings.sort,
+                descending,
+                ..Default::default()
+            };
+            for query in ["report", "new", "none"] {
+                let rows = engine.search(query, &options).unwrap().rows;
+                let expected = view.locate_by_scan(&engine, &rows);
+                let actual = view.locate_sparse(&engine, &rows);
+                assert_eq!(actual.top, expected.top);
+                assert_eq!(actual.selected, expected.selected);
+                assert_eq!(actual.selection_mark, expected.selection_mark);
+                assert_eq!(actual.selection, expected.selection);
+                if query == "report" {
+                    assert_eq!(actual.selection.len(), 3);
+                }
+            }
+        }
     }
     #[test]
     fn query_or_sort_changes_reset_saved_view() {
