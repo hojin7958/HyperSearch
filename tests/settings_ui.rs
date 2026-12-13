@@ -121,6 +121,102 @@ fn settings_save_exclusions_filter_cached_rows_and_preserve_cancelled_removal() 
     let main = find_own_window("QuickFind.MainWindow");
     let list = unsafe { GetDlgItem(main, 108) };
     assert!(text(main).contains("*파일명*.xlsx"));
+    // The new clear control must remain a real, named button. Its edit should
+    // be undoable, and invalid regexes should not masquerade as zero matches.
+    unsafe {
+        let edit = GetDlgItem(main, 100);
+        let clear = GetDlgItem(main, 111);
+        let status = GetDlgItem(main, 110);
+        let regex = GetDlgItem(main, 101);
+        assert_eq!(text(clear), "검색어 지우기");
+        assert_eq!(IsWindowVisible(clear), 0);
+        SendMessageW(edit, WM_SETTEXT, 0, wide("keep").as_ptr() as isize);
+        until(|| SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 1);
+        assert_ne!(IsWindowVisible(clear), 0);
+        assert!(text(status).contains("1 / 6개"));
+        SendMessageW(clear, BM_CLICK, 0, 0);
+        until(|| SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 6);
+        assert!(text(edit).is_empty());
+        assert_eq!(IsWindowVisible(clear), 0);
+        assert_ne!(SendMessageW(edit, EM_CANUNDO, 0, 0), 0);
+        assert_ne!(SendMessageW(edit, WM_UNDO, 0, 0), 0);
+        until(|| SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 1);
+        assert_eq!(text(edit), "keep");
+        SendMessageW(edit, WM_SETTEXT, 0, wide("[").as_ptr() as isize);
+        until(|| text(status).starts_with("검색 결과 없음"));
+        SendMessageW(regex, BM_CLICK, 0, 0);
+        until(|| text(status).starts_with("정규식 오류"));
+        assert!(text(status).contains("대괄호"));
+        SendMessageW(regex, BM_CLICK, 0, 0);
+        SendMessageW(clear, BM_CLICK, 0, 0);
+        until(|| SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 6);
+        assert!(!text(status).contains("오류"));
+    }
+    // Drive the same DPI-change message used when a window crosses monitors.
+    // The real controls must leave space for the edit and keep both index actions reachable.
+    unsafe {
+        let mut original = RECT::default();
+        GetWindowRect(main, &mut original);
+        let original_dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(main);
+        for dpi in [96, 144, 192] {
+            for (width, compact) in [(580, true), (1150, false)] {
+                let rect = RECT {
+                    left: original.left,
+                    top: original.top,
+                    right: original.left + width * dpi / 96,
+                    bottom: original.top + 400 * dpi / 96,
+                };
+                SendMessageW(
+                    main,
+                    WM_DPICHANGED,
+                    (dpi | dpi << 16) as usize,
+                    &rect as *const _ as isize,
+                );
+                for (id, visible) in [(105, !compact), (107, !compact), (109, compact)] {
+                    assert_eq!(
+                        IsWindowVisible(GetDlgItem(main, id)) != 0,
+                        visible,
+                        "dpi={dpi} id={id}"
+                    );
+                }
+                if !compact {
+                    let columns: Vec<_> = (0..5)
+                        .map(|i| SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32)
+                        .collect();
+                    let mut client = RECT::default();
+                    GetClientRect(list, &mut client);
+                    let spare = client.right - columns.iter().sum::<i32>();
+                    assert!(
+                        (0..=30 * dpi / 96).contains(&spare),
+                        "table width {columns:?}, spare={spare}, dpi={dpi}"
+                    );
+                    assert!(columns[0] >= 200 * dpi / 96 && columns[1] >= 240 * dpi / 96);
+                    assert!(columns[3] >= 130 * dpi / 96 && columns[3] == columns[4]);
+                }
+                let mut prev = RECT::default();
+                for id in [100, 101, 102, 103, 104, 105, 107, 109, 106] {
+                    let hwnd = GetDlgItem(main, id);
+                    if IsWindowVisible(hwnd) == 0 {
+                        continue;
+                    }
+                    let mut rect = RECT::default();
+                    GetWindowRect(hwnd, &mut rect);
+                    if id == 100 {
+                        assert!(rect.right - rect.left >= 145 * dpi / 96);
+                    } else {
+                        assert!(rect.left >= prev.right, "overlap at {dpi}%, id={id}");
+                    }
+                    prev = rect;
+                }
+            }
+        }
+        SendMessageW(
+            main,
+            WM_DPICHANGED,
+            (original_dpi | original_dpi << 16) as usize,
+            &original as *const _ as isize,
+        );
+    }
     unsafe {
         SendMessageW(main, WM_COMMAND, 106, 0);
     }
@@ -174,6 +270,11 @@ fn settings_save_exclusions_filter_cached_rows_and_preserve_cancelled_removal() 
         serde_json::from_slice(&std::fs::read(data.join("settings.json")).unwrap()).unwrap();
     assert_eq!(saved.excluded_folders, [excluded.clone()]);
     assert_eq!(saved.font_size, 9.0);
+    assert_eq!(
+        saved.column_widths,
+        Settings::default().column_widths,
+        "auto-fitted widths must not replace manual preferences"
+    );
     assert!(!saved.check_updates_on_startup);
     let cached = cache::load_with_exclusions(
         &data.join("index.bin"),

@@ -2,7 +2,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
     cache,
-    engine::{EntryKind, SearchEngine, SearchMode, SearchOptions, SortField},
+    engine::{
+        EntryKind, InteractiveSearch, RowOrder, SearchEngine, SearchMode, SearchOptions,
+        SearchStop, SortField,
+    },
     indexer,
     model::Index,
     platform::{self, Shell, ShellEvent},
@@ -13,7 +16,7 @@ use chrono::{DateTime, Local};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     mem::{size_of, zeroed},
     ops::Range,
@@ -22,7 +25,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     time::{Duration, Instant},
@@ -41,6 +44,11 @@ use windows_sys::Win32::{
     },
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
+
+#[path = "row_bitmap.rs"]
+mod row_bitmap;
+#[path = "search_chrome.rs"]
+mod search_chrome;
 
 // Keep existing window/mutex identifiers compatible with earlier releases.
 const CLASS: &str = "QuickFind.MainWindow";
@@ -67,6 +75,9 @@ const REFRESH: usize = 105;
 const SETTINGS: usize = 106;
 const FAST: usize = 107;
 const RESULTS: usize = 108;
+const INDEX_MENU: usize = 109;
+const STATUS: usize = 110;
+const CLEAR_QUERY: usize = 111;
 const SAVE_SETTINGS: usize = 200;
 const HOTKEY_EDIT: usize = 201;
 const ROOTS_EDIT: usize = 202;
@@ -82,9 +93,20 @@ const CHECK_RELEASE: usize = 230;
 const AUTO_RELEASE: usize = 224;
 const RELEASE_STATUS: usize = 225;
 const INSTALL_INDEXER: usize = 231;
+// GDI colors are BGR. Names and the active sort stand out from file metadata.
 const BG: u32 = 0x00201c19;
-const INPUT_BG: u32 = 0x002b2622;
-const FG: u32 = 0x00eee9e6;
+const INPUT_BG: u32 = 0x002e2823;
+const FG: u32 = 0x00f8f4ef;
+const MUTED: u32 = 0x00cbbeb2;
+const ACCENT: u32 = 0x00ffbf76;
+const EDGE: u32 = 0x004f443c;
+const STRIPE: u32 = 0x0028211c;
+const SELECTION: u32 = 0x0076502b;
+const HOVER: u32 = 0x0044382d;
+const ERROR_TEXT: u32 = 0x009fa1ff;
+const COLUMNS: [&str; 5] = ["이름", "폴더 경로", "크기", "생성일", "수정일"];
+const SS_OWNERDRAW: u32 = 0x0d;
+const SS_NOTIFY: u32 = 0x100;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -188,7 +210,7 @@ enum AppEvent {
     Search {
         sequence: u64,
         revision: u64,
-        result: Result<(Vec<u32>, f64), String>,
+        result: Result<(RowOrder, f64), String>,
         restore: Option<ViewPosition>,
     },
     Updated {
@@ -222,6 +244,7 @@ enum AppEvent {
     Error(String),
 }
 struct SearchRequest {
+    token: u64,
     sequence: u64,
     revision: u64,
     engine: Arc<SearchEngine>,
@@ -234,19 +257,11 @@ fn search_worker(
     settings: Settings,
     cache_ready: Sender<Option<CachedSnapshot>>,
     window_ready: Receiver<EventSender>,
-    requests: Receiver<SearchRequest>,
+    requests: Receiver<Option<SearchRequest>>,
+    latest: Arc<AtomicU64>,
 ) {
-    // With a saved query, restoring the edit control takes precedence over a
-    // short search. Opening every row takes longer and benefits from overlapping
-    // its cache read and sort with control creation.
-    let attached = if settings.query.is_empty() {
-        None
-    } else {
-        let Ok(events) = window_ready.recv() else {
-            return;
-        };
-        Some(events)
-    };
+    // Read the snapshot in parallel with window creation for either a saved
+    // search or an empty list. A new edit cancels any stale opening result.
     let snapshot = CachedSnapshot::open(&settings.roots, &settings.excluded_folders);
     let engine = match &snapshot {
         Some(CachedSnapshot::Local(engine, _) | CachedSnapshot::Resident { engine, .. }) => {
@@ -257,7 +272,7 @@ fn search_worker(
     if cache_ready.send(snapshot).is_err() {
         return;
     }
-    let mut session = crate::engine::SearchSession::default();
+    let mut session = InteractiveSearch::default();
     let options = SearchOptions {
         mode: input_mode(&settings.query, settings.mode == SearchMode::Regex),
         ..options_from_settings(&settings)
@@ -265,32 +280,45 @@ fn search_worker(
     // Build the actual saved result while Windows constructs the first window.
     // Keep only a weak identity so a replaced index can be retired immediately.
     let mut opening = engine.map(|engine| {
-        let result = session.search(&engine, &settings.query, &options);
+        let result = session.search(
+            &engine,
+            &settings.query,
+            &options,
+            SearchStop::new(&latest, 0),
+        );
         (Arc::downgrade(&engine), result)
     });
-    let Some(events) = attached.or_else(|| window_ready.recv().ok()) else {
+    let Ok(events) = window_ready.recv() else {
         return;
     };
     while let Ok(mut request) = requests.recv() {
         while let Ok(newest) = requests.try_recv() {
             request = newest;
         }
+        let Some(request) = request else {
+            opening = None;
+            session = InteractiveSearch::default();
+            continue;
+        };
+        let stop = SearchStop::new(&latest, request.token);
         let ready = opening.take().filter(|(engine, _)| {
-            engine.ptr_eq(&Arc::downgrade(&request.engine))
+            request.token == 0
+                && engine.ptr_eq(&Arc::downgrade(&request.engine))
                 && settings.query == request.query
                 && options == request.options
         });
         let result = match ready {
             Some((_, result)) => result,
-            None => session.search(&request.engine, &request.query, &request.options),
+            None => session.search(&request.engine, &request.query, &request.options, stop),
         };
-        let mut restore = None;
-        let result = result.map(|r| {
-            restore = request
+        if stop.stopped() {
+            continue;
+        }
+        let restore = result.as_ref().ok().and_then(|(rows, _)| {
+            request
                 .restore
                 .as_ref()
-                .map(|view| view.locate(&request.engine, &r.rows));
-            (r.rows, r.elapsed_ms)
+                .map(|view| view.locate(&request.engine, rows))
         });
         events.send(AppEvent::Search {
             sequence: request.sequence,
@@ -324,14 +352,14 @@ fn options_from_settings(settings: &Settings) -> SearchOptions {
 struct PrepareRequest {
     generation: u64,
     search: SearchRequest,
-    previous: Option<(Arc<SearchEngine>, Arc<Vec<u32>>)>,
+    previous: Option<(Arc<SearchEngine>, RowOrder)>,
 }
 struct PreparedUpdate {
     generation: u64,
     revision: u64,
     sequence: u64,
     engine: Arc<SearchEngine>,
-    result: Result<(Vec<u32>, f64), String>,
+    result: Result<(RowOrder, f64), String>,
     view: Option<SavedView>,
     restore: Option<ViewPosition>,
 }
@@ -403,17 +431,55 @@ struct CachedRow {
     path: String,
     is_dir: bool,
 }
-// The list requests text separately for each subitem, then custom-draws the
-// first two. Reuse their UTF-16 text and matches as rows scroll or repaint.
+// Painting, label tips and native text requests share the same UTF-16 cells.
 struct DisplayRow {
     item: usize,
     epoch: u64,
-    sequence: u64,
     frozen: bool,
     text: [Vec<u16>; 5],
     matches: [Vec<Range<usize>>; 2],
-    labels: [RefCell<Option<CellTextLayout>>; 2],
+    labels: [RefCell<Option<CellTextLayout>>; 5],
+    image: RefCell<Option<row_bitmap::CachedLine>>,
     icon: RowIcon,
+}
+type Viewport = [Option<Rc<DisplayRow>>; 128];
+const VIEWPORT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+struct SavedViewport {
+    query: String,
+    options: SearchOptions,
+    cells: Viewport,
+    bytes: usize,
+}
+impl DisplayRow {
+    fn allocated_bytes(&self) -> usize {
+        let icon = match &self.icon {
+            RowIcon::Shell(s) => s.capacity(),
+            RowIcon::Frozen(_) => 0,
+        };
+        size_of::<Self>()
+            + self
+                .image
+                .borrow()
+                .as_ref()
+                .map_or(0, row_bitmap::CachedLine::bytes)
+            + icon
+            + self.text.iter().map(|s| s.capacity() * 2).sum::<usize>()
+            + self
+                .matches
+                .iter()
+                .map(|v| v.capacity() * size_of::<Range<usize>>())
+                .sum::<usize>()
+            + self
+                .labels
+                .iter()
+                .filter_map(|l| {
+                    l.borrow().as_ref().map(|l| {
+                        l.shortened.as_deref().map_or(0, std::mem::size_of_val)
+                            + std::mem::size_of_val(&*l.highlights)
+                    })
+                })
+                .sum::<usize>()
+    }
 }
 struct CellTextLayout {
     font: HFONT,
@@ -421,97 +487,119 @@ struct CellTextLayout {
     width: i32,
     shortened: Option<Box<[u16]>>,
     highlights: Box<[Range<i32>]>,
-    line_height: i32,
+    x_offset: i32,
 }
 const LABEL_FLAGS: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
 impl CellTextLayout {
-    unsafe fn first_paint(
+    unsafe fn measure(
         dc: HDC,
         label: RECT,
         original: &[u16],
         matches: &[Range<usize>],
         font: HFONT,
         dpi: u32,
+        align_right: bool,
     ) -> Self {
-        let mut rendered = Vec::with_capacity(original.len() + 5);
-        rendered.extend_from_slice(original);
-        rendered.resize(original.len() + 5, 0);
-        let mut rect = label;
-        DrawTextExW(
-            dc,
-            rendered.as_mut_ptr(),
-            original.len() as i32,
-            &mut rect,
-            LABEL_FLAGS | DT_MODIFYSTRING,
-            null_mut(),
-        );
-        let length = rendered
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(rendered.len());
-        rendered.truncate(length);
-        let mut visible = original
-            .iter()
-            .zip(&rendered)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if length < original.len() && rendered.ends_with(&[46, 46, 46]) {
-            visible = visible.min(length.saturating_sub(3));
-        }
-        let mut metrics: TEXTMETRICW = zeroed();
-        let mut highlights = Vec::new();
-        if !matches.is_empty() {
-            GetTextMetricsW(dc, &mut metrics);
-            for span in matches {
-                let end = span.end.min(visible);
-                if span.start >= end {
-                    continue;
-                }
-                let mut start_size: SIZE = zeroed();
-                let mut end_size: SIZE = zeroed();
-                GetTextExtentPoint32W(dc, original.as_ptr(), span.start as i32, &mut start_size);
-                GetTextExtentPoint32W(dc, original.as_ptr(), end as i32, &mut end_size);
-                highlights.push(start_size.cx..end_size.cx);
+        let width = label.right - label.left;
+        let mut size = SIZE::default();
+        GetTextExtentPoint32W(dc, original.as_ptr(), original.len() as i32, &mut size);
+        let mut visible = original.len();
+        let shortened = if size.cx > width {
+            // Keep Windows' ellipsis rules for complex text and very narrow columns.
+            let mut rendered = Vec::with_capacity(original.len() + 5);
+            rendered.extend_from_slice(original);
+            rendered.resize(original.len() + 5, 0);
+            let mut rect = label;
+            DrawTextExW(
+                dc,
+                rendered.as_mut_ptr(),
+                original.len() as i32,
+                &mut rect,
+                LABEL_FLAGS | DT_MODIFYSTRING | DT_CALCRECT,
+                null_mut(),
+            );
+            let length = rendered
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(original.len());
+            rendered.truncate(length);
+            visible = original
+                .iter()
+                .zip(&rendered)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if rendered.ends_with(&[46, 46, 46]) {
+                visible = visible.min(length.saturating_sub(3));
             }
+            if align_right {
+                GetTextExtentPoint32W(dc, rendered.as_ptr(), length as i32, &mut size);
+            }
+            Some(rendered.into_boxed_slice())
+        } else {
+            None
+        };
+        let mut highlights = Vec::new();
+        for span in matches {
+            let end = span.end.min(visible);
+            if span.start >= end {
+                continue;
+            }
+            let mut start_size = SIZE::default();
+            let mut end_size = SIZE::default();
+            GetTextExtentPoint32W(dc, original.as_ptr(), span.start as i32, &mut start_size);
+            GetTextExtentPoint32W(dc, original.as_ptr(), end as i32, &mut end_size);
+            highlights.push(start_size.cx..end_size.cx);
         }
         Self {
             font,
             dpi,
-            width: label.right - label.left,
-            shortened: (rendered != original).then(|| rendered.into_boxed_slice()),
+            width,
+            shortened,
             highlights: highlights.into_boxed_slice(),
-            line_height: metrics.tmHeight,
+            x_offset: if align_right {
+                (width - size.cx).max(0)
+            } else {
+                0
+            },
         }
     }
-    unsafe fn draw_highlights(&self, dc: HDC, label: RECT, text: &[u16], brush: HBRUSH) {
-        let top = label.top + (label.bottom - label.top - self.line_height) / 2;
+    unsafe fn paint(&self, dc: HDC, label: RECT, original: &[u16], height: i32) {
+        let top = label.top + (label.bottom - label.top - height) / 2;
+        let text = self.shortened.as_deref().unwrap_or(original);
+        ExtTextOutW(
+            dc,
+            label.left + self.x_offset,
+            top,
+            ETO_CLIPPED,
+            &label,
+            text.as_ptr(),
+            text.len() as u32,
+            null(),
+        );
+        if self.highlights.is_empty() {
+            return;
+        }
+        SetBkColor(dc, 0x005bd4ff);
+        SetTextColor(dc, 0x00201c19);
         for span in &self.highlights {
             let highlight = RECT {
                 left: label.left + span.start,
                 top,
                 right: (label.left + span.end).min(label.right),
-                bottom: top + self.line_height,
+                bottom: top + height,
             };
-            let saved = SaveDC(dc);
-            IntersectClipRect(
-                dc,
-                highlight.left,
-                highlight.top,
-                highlight.right,
-                highlight.bottom,
-            );
-            SetDCBrushColor(dc, 0x005bd4ff);
-            FillRect(dc, &highlight, brush);
-            SetTextColor(dc, 0x00201c19);
-            let mut rect = label;
-            DrawTextW(
-                dc,
-                text.as_ptr(),
-                text.len() as i32,
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-            RestoreDC(dc, saved);
+            if highlight.right > highlight.left {
+                ExtTextOutW(
+                    dc,
+                    label.left,
+                    top,
+                    ETO_OPAQUE | ETO_CLIPPED,
+                    &highlight,
+                    text.as_ptr(),
+                    text.len() as u32,
+                    null(),
+                );
+            }
         }
     }
 }
@@ -585,7 +673,7 @@ impl SavedView {
             && old.sort == settings.sort
             && old.descending == settings.descending
     }
-    fn locate(&self, engine: &SearchEngine, rows: &[u32]) -> ViewPosition {
+    fn locate(&self, engine: &SearchEngine, rows: &RowOrder) -> ViewPosition {
         if rows.len() >= 16_384 && self.selection.len() <= 256 {
             return self.locate_sparse(engine, rows);
         }
@@ -594,7 +682,7 @@ impl SavedView {
     /// A small selection in a large sorted result usually touches only a few
     /// folders. Resolve identities in those folders, then find their ranked
     /// positions with the same comparator that produced this result.
-    fn locate_sparse(&self, engine: &SearchEngine, rows: &[u32]) -> ViewPosition {
+    fn locate_sparse(&self, engine: &SearchEngine, rows: &RowOrder) -> ViewPosition {
         #[derive(Default)]
         struct Targets<'a> {
             anchor: Option<&'a str>,
@@ -673,7 +761,7 @@ impl SavedView {
             selection,
         }
     }
-    fn locate_by_scan(&self, engine: &SearchEngine, rows: &[u32]) -> ViewPosition {
+    fn locate_by_scan(&self, engine: &SearchEngine, rows: &RowOrder) -> ViewPosition {
         let index = engine.index();
         let locate = |target: &Option<RowTarget>| {
             target.as_ref().and_then(|target| {
@@ -721,7 +809,7 @@ impl SavedView {
 }
 enum CacheRequest {
     Save(Arc<Index>),
-    Retire(Option<Arc<SearchEngine>>, Arc<Vec<u32>>),
+    Retire(Option<Arc<SearchEngine>>, RowOrder),
     Flush(Sender<()>),
     Stop,
 }
@@ -1366,10 +1454,13 @@ fn refresh_snapshot(
 }
 
 struct App {
+    dpi: u32,
     hwnd: HWND,
     query: HWND,
     query_frame: HWND,
+    clear_query: HWND,
     highlighter: crate::highlight::Highlighter,
+    highlight_path: bool,
     list: HWND,
     status: HWND,
     regex: HWND,
@@ -1390,13 +1481,15 @@ struct App {
     settings_error: HWND,
     hotkey_paused: bool,
     font: HFONT,
+    text_height: i32,
     background: HBRUSH,
     input_background: HBRUSH,
     settings: Settings,
     shell: Option<Shell>,
     events: EventSender,
     event_rx: Receiver<AppEvent>,
-    search_tx: Sender<SearchRequest>,
+    search_tx: Sender<Option<SearchRequest>>,
+    latest_search: Arc<AtomicU64>,
     prepare_tx: Sender<PrepareRequest>,
     icon_tx: SyncSender<String>,
     cache_tx: Sender<CacheRequest>,
@@ -1419,7 +1512,7 @@ struct App {
     resident_request_at: Instant,
     resident_request_barrier: u128,
     resident_delta_stamp: Option<std::time::SystemTime>,
-    rows: Arc<Vec<u32>>,
+    rows: RowOrder,
     accessibility: Option<crate::accessibility::Accessibility>,
     accessibility_epoch: u64,
     rows_revision: u64,
@@ -1436,7 +1529,11 @@ struct App {
     discard_cache_on_exit: bool,
     refresh_after_operation: Option<bool>,
     frozen_copies: FrozenCopies,
-    display_rows: [Option<Rc<DisplayRow>>; 128],
+    display_rows: Viewport,
+    paint_surface: Option<row_bitmap::Surface>,
+    display_key: Option<(String, SearchOptions)>,
+    display_revision: u64,
+    recent_viewports: VecDeque<SavedViewport>,
     sequence: u64,
     revision: u64,
     generation: u64,
@@ -1472,10 +1569,20 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let (cache_ready, opening_cache) = mpsc::channel();
     let (window_ready, window) = mpsc::channel();
     let (search_tx, requests) = mpsc::channel();
+    let latest_search = Arc::new(AtomicU64::new(0));
+    let worker_latest = latest_search.clone();
     let opening_settings = settings.clone();
     std::thread::Builder::new()
         .name("search".into())
-        .spawn(move || search_worker(opening_settings, cache_ready, window, requests))
+        .spawn(move || {
+            search_worker(
+                opening_settings,
+                cache_ready,
+                window,
+                requests,
+                worker_latest,
+            )
+        })
         .map_err(|e| e.to_string())?;
     unsafe {
         struct ComGuard(bool);
@@ -1523,10 +1630,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
             .window_pos
             .unwrap_or([CW_USEDEFAULT as f32, CW_USEDEFAULT as f32]);
         let mut app = Box::new(App {
+            dpi: 96,
             hwnd: null_mut(),
             query: null_mut(),
             query_frame: null_mut(),
+            clear_query: null_mut(),
             highlighter: crate::highlight::Highlighter::default(),
+            highlight_path: false,
             list: null_mut(),
             status: null_mut(),
             regex: null_mut(),
@@ -1547,6 +1657,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             settings_error: null_mut(),
             hotkey_paused: false,
             font: null_mut(),
+            text_height: 0,
             background,
             input_background: CreateSolidBrush(INPUT_BG),
             settings,
@@ -1559,6 +1670,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             },
             event_rx: rx,
             search_tx,
+            latest_search,
             prepare_tx,
             icon_tx,
             cache_tx,
@@ -1581,7 +1693,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             resident_request_at: Instant::now() - Duration::from_secs(20),
             resident_request_barrier: 0,
             resident_delta_stamp: None,
-            rows: Arc::new(Vec::new()),
+            rows: RowOrder::default(),
             accessibility: None,
             accessibility_epoch: 0,
             rows_revision: 0,
@@ -1599,6 +1711,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
             refresh_after_operation: None,
             frozen_copies: FrozenCopies::default(),
             display_rows: [const { None }; 128],
+            paint_surface: None,
+            display_key: None,
+            display_revision: 0,
+            recent_viewports: VecDeque::new(),
             sequence: 0,
             revision: 0,
             generation: 0,
@@ -1623,7 +1739,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             wide(CLASS).as_ptr(),
-            wide("Hyperfinder - 고속파일 검색, *파일명*.xlsx 확장자검색가능, 단축키설정, 폴더더블클릭 폴더탐색기열기, 파일명클릭(1) 경로복사, 파일명 더블클릭(2) 파일실행").as_ptr(),
+            wide("Hyperfinder  —  파일 검색   ·   예시  *파일명*.xlsx").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             pos[0] as i32,
             pos[1] as i32,
@@ -1740,12 +1856,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     let app = &mut *ptr;
     match message {
         WM_CREATE => {
+            app.dpi = GetDpiForWindow(hwnd).max(96);
             app.create_controls();
             0
         }
         WM_SIZE => {
+            if w == SIZE_MINIMIZED as usize {
+                return 0;
+            }
             app.layout();
-            if w != SIZE_MINIMIZED as usize && !app.initializing {
+            if !app.initializing {
                 app.defer_save();
             }
             0
@@ -1757,6 +1877,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             DefWindowProcW(hwnd, message, w, l)
         }
         WM_DPICHANGED => {
+            app.dpi = (w as u32 & 0xffff).max(96);
             let r = &*(l as *const RECT);
             SetWindowPos(
                 hwnd,
@@ -1773,7 +1894,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
         WM_GETMINMAXINFO => {
             let m = &mut *(l as *mut MINMAXINFO);
-            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            let scale = app.dpi as f32 / 96.0;
             m.ptMinTrackSize = POINT {
                 x: app.minimum_window_width(),
                 y: (320.0 * scale) as i32,
@@ -1787,6 +1908,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         WM_NOTIFY => app.notify(l),
         WM_TIMECHANGE | WM_SETTINGCHANGE | WM_FONTCHANGE | WM_DISPLAYCHANGE => {
             app.display_rows.fill(None);
+            app.recent_viewports.clear();
             DefWindowProcW(hwnd, message, w, l)
         }
         WM_CLOSE => {
@@ -1821,15 +1943,24 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             }
         }
         WM_DRAWITEM => {
-            app.draw_button(l);
+            let draw = &*(l as *const DRAWITEMSTRUCT);
+            match draw.CtlID as usize {
+                RESULTS => app.draw_result(draw),
+                QUERY_FRAME => app.draw_query_frame(draw),
+                CLEAR_QUERY => app.draw_clear_query(draw),
+                STATUS => app.draw_status(draw),
+                _ => app.draw_button(l),
+            }
+            1
+        }
+        WM_MEASUREITEM if w == RESULTS => {
+            let measure = &mut *(l as *mut MEASUREITEMSTRUCT);
+            measure.itemHeight = app.text_height as u32 + 6 * app.dpi / 96;
             1
         }
         WM_MEASUREITEM if w == KIND => {
             let measure = &mut *(l as *mut MEASUREITEMSTRUCT);
-            measure.itemHeight = (app.settings.font_size * GetDpiForWindow(hwnd).max(96) as f32
-                / 72.0)
-                .ceil() as u32
-                + 8;
+            measure.itemHeight = (app.settings.font_size * app.dpi as f32 / 72.0).ceil() as u32 + 8;
             1
         }
         WM_TIMER => {
@@ -1887,6 +2018,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         HEADER_CHANGED => {
+            app.remember_columns();
             app.defer_save();
             0
         }
@@ -1970,7 +2102,13 @@ impl App {
     }
     unsafe fn create_controls(&mut self) {
         self.install_font();
-        self.query_frame = self.control("Static", "", WS_BORDER, QUERY_FRAME, self.hwnd);
+        self.query_frame = self.control(
+            "Static",
+            "",
+            SS_OWNERDRAW | SS_NOTIFY | WS_CLIPSIBLINGS,
+            QUERY_FRAME,
+            self.hwnd,
+        );
         self.query = self.control(
             "Edit",
             &self.settings.query,
@@ -1978,13 +2116,34 @@ impl App {
             QUERY,
             self.hwnd,
         );
+        // A focused native cue banner clears the single-line edit's undo
+        // record when its last character is removed.
         SendMessageW(
             self.query,
             EM_SETCUEBANNER,
             0,
-            wide("파일·폴더 검색  ·  *보고서*  /  *.pdf").as_ptr() as isize,
+            wide("파일 또는 폴더 검색").as_ptr() as isize,
         );
         SetWindowSubclass(self.query, Some(query_subclass), QUERY, 0);
+        self.clear_query = self.control(
+            "Button",
+            "검색어 지우기",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            CLEAR_QUERY,
+            self.hwnd,
+        );
+        if self.settings.query.is_empty() {
+            ShowWindow(self.clear_query, SW_HIDE);
+        }
+        SetWindowPos(
+            self.query_frame,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         self.regex = self.control(
             "Button",
             "정규식",
@@ -2007,7 +2166,7 @@ impl App {
             self.hwnd,
         );
         for button in [self.regex, self.path, self.case] {
-            SetWindowTheme(button, wide("").as_ptr(), wide("").as_ptr());
+            SetWindowTheme(button, wide("DarkMode_Explorer").as_ptr(), null());
         }
         SendMessageW(
             self.regex,
@@ -2069,19 +2228,26 @@ impl App {
         );
         self.control(
             "Button",
+            "인덱스 메뉴",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            INDEX_MENU,
+            self.hwnd,
+        );
+        self.control(
+            "Button",
             "설정",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             SETTINGS,
             self.hwnd,
         );
-        self.status = self.control("Static", "인덱스 준비 중", 0x00004000, 110, self.hwnd);
+        self.status = self.control("Static", "인덱스 준비 중", SS_OWNERDRAW, STATUS, self.hwnd);
         self.list = self.control(
             "SysListView32",
             "",
             WS_TABSTOP
-                | WS_BORDER
                 | LVS_REPORT
                 | LVS_OWNERDATA
+                | LVS_OWNERDRAWFIXED
                 | LVS_SHOWSELALWAYS
                 | LVS_EDITLABELS
                 | LVS_SHAREIMAGELISTS,
@@ -2107,10 +2273,7 @@ impl App {
             self as *mut Self as usize,
         );
         self.accessibility = Some(crate::accessibility::Accessibility::new(self.list as usize));
-        for (i, title) in ["이름", "폴더 경로", "크기", "생성일", "수정일"]
-            .iter()
-            .enumerate()
-        {
+        for (i, title) in COLUMNS.iter().enumerate() {
             let mut text = wide(title);
             let column = LVCOLUMNW {
                 mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
@@ -2138,7 +2301,8 @@ impl App {
     }
     unsafe fn install_font(&mut self) {
         self.display_rows.fill(None);
-        let dpi = GetDpiForWindow(self.hwnd).max(96);
+        self.recent_viewports.clear();
+        let dpi = self.dpi;
         let height = -(self.settings.font_size * dpi as f32 / 72.0).round() as i32;
         let font = CreateFontW(
             height,
@@ -2158,6 +2322,13 @@ impl App {
         );
         let old = self.font;
         self.font = font;
+        let dc = GetDC(self.hwnd);
+        let previous = SelectObject(dc, font);
+        let mut metrics = TEXTMETRICW::default();
+        GetTextMetricsW(dc, &mut metrics);
+        SelectObject(dc, previous);
+        ReleaseDC(self.hwnd, dc);
+        self.text_height = metrics.tmHeight.max(-height);
         for hwnd in [
             self.query,
             self.list,
@@ -2171,7 +2342,7 @@ impl App {
                 SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
             }
         }
-        for id in [REFRESH, FAST, SETTINGS] {
+        for id in [REFRESH, FAST, INDEX_MENU, SETTINGS] {
             let child = GetDlgItem(self.hwnd, id as i32);
             if !child.is_null() {
                 SendMessageW(child, WM_SETFONT, font as usize, 1);
@@ -2181,8 +2352,8 @@ impl App {
             DeleteObject(old);
         }
     }
-    unsafe fn toolbar_metrics(&self) -> ([i32; 7], i32) {
-        let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+    unsafe fn toolbar_metrics(&self) -> ([i32; 8], i32) {
+        let scale = self.dpi as f32 / 96.0;
         let s = |x: i32| (x as f32 * scale).round() as i32;
         let dc = GetDC(self.hwnd);
         let old = SelectObject(dc, self.font);
@@ -2192,10 +2363,11 @@ impl App {
             ("정규식", 20),
             ("전체 경로", 20),
             ("대소문자", 20),
-            ("파일 + 폴더", 30),
-            ("새로고침", 14),
-            ("전체 재색인", 14),
-            ("설정", 14),
+            ("파일 + 폴더", 35),
+            ("새로고침", 18),
+            ("전체 재색인", 18),
+            ("설정", 18),
+            ("인덱스", 30),
         ]
         .map(|(label, extra)| {
             let text = wide(label);
@@ -2208,18 +2380,18 @@ impl App {
         (widths, metrics.tmHeight)
     }
     unsafe fn minimum_window_width(&self) -> i32 {
-        let dpi = GetDpiForWindow(self.hwnd).max(96);
+        let dpi = self.dpi;
         let s = |x: i32| (x as f32 * dpi as f32 / 96.0).round() as i32;
         if self.font.is_null() {
-            return s(800);
+            return s(600);
         }
         let (widths, _) = self.toolbar_metrics();
         let mut rect = RECT {
-            right: widths.iter().sum::<i32>() + s(6) * 2 + s(4) * 7 + s(160),
+            right: widths[..4].iter().sum::<i32>() + widths[6] + widths[7] + s(16 + 6 * 6 + 196),
             ..zeroed()
         };
         AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, dpi);
-        (rect.right - rect.left).max(s(800))
+        rect.right - rect.left
     }
     unsafe fn layout(&self) {
         if self.list.is_null() {
@@ -2227,13 +2399,20 @@ impl App {
         }
         let mut r: RECT = zeroed();
         GetClientRect(self.hwnd, &mut r);
-        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+        let dpi = self.dpi as f32 / 96.0;
         let s = |x: i32| (x as f32 * dpi).round() as i32;
-        let pad = s(6);
-        let gap = s(4);
+        let pad = s(8);
+        let gap = s(6);
         let width = r.right;
         let (widths, text_height) = self.toolbar_metrics();
-        let minimum_client = widths.iter().sum::<i32>() + pad * 2 + gap * 7 + s(160);
+        let full_tools = widths[..7].iter().sum::<i32>() + gap * 7;
+        let compact = width < full_tools + pad * 2 + s(300);
+        let tools = if compact {
+            widths[..4].iter().sum::<i32>() + widths[6] + widths[7] + gap * 6
+        } else {
+            full_tools
+        };
+        let minimum_client = tools + pad * 2 + s(196);
         if width < minimum_client {
             // A larger saved font still needs one row with readable labels and
             // room to type. Grow only a window too narrow for its actual font.
@@ -2253,19 +2432,27 @@ impl App {
             }
         }
         let query_height = (text_height + s(2)).max(s(14));
-        let frame_height = s(28).max(query_height + s(8));
-        let query_width = width - pad * 2 - gap * 7 - widths.iter().sum::<i32>();
+        let frame_height = s(32).max(query_height + s(10));
+        let query_width = width - pad * 2 - tools;
         MoveWindow(self.query_frame, pad, pad, query_width, frame_height, 1);
         MoveWindow(
             self.query,
-            pad + s(5),
+            pad + s(26),
             pad + (frame_height - query_height) / 2,
-            (query_width - s(10)).max(1),
+            (query_width - s(50)).max(1),
             query_height,
             1,
         );
+        MoveWindow(
+            self.clear_query,
+            pad + query_width - s(24),
+            pad + s(3),
+            s(22),
+            frame_height - s(6),
+            1,
+        );
         let mut x = pad + query_width + gap;
-        for (i, (control, control_width)) in [
+        let controls = [
             self.regex,
             self.path,
             self.case,
@@ -2273,11 +2460,21 @@ impl App {
             GetDlgItem(self.hwnd, REFRESH as i32),
             GetDlgItem(self.hwnd, FAST as i32),
             GetDlgItem(self.hwnd, SETTINGS as i32),
-        ]
-        .into_iter()
-        .zip(widths)
-        .enumerate()
-        {
+            GetDlgItem(self.hwnd, INDEX_MENU as i32),
+        ];
+        for i in [0, 1, 2, 3, 4, 5, 7, 6] {
+            let (control, control_width) = (controls[i], widths[i]);
+            let shown = match i {
+                4 | 5 => !compact,
+                7 => compact,
+                _ => true,
+            };
+            if matches!(i, 4 | 5 | 7) {
+                ShowWindow(control, if shown { SW_SHOWNA } else { SW_HIDE });
+            }
+            if !shown {
+                continue;
+            }
             MoveWindow(
                 control,
                 x,
@@ -2300,21 +2497,23 @@ impl App {
             }
             x += control_width + gap;
         }
-        let list_top = pad + frame_height + s(6);
+        let list_top = pad + frame_height + s(8);
+        let status_height = s(32).max(text_height + s(10));
         MoveWindow(
             self.list,
             pad,
             list_top,
             width - pad * 2,
-            (r.bottom - list_top - s(30)).max(20),
+            (r.bottom - list_top - status_height).max(20),
             1,
         );
+        self.fit_columns(width - pad * 2);
         MoveWindow(
             self.status,
             pad,
-            r.bottom - s(25),
+            r.bottom - status_height,
             width - pad * 2,
-            s(22),
+            status_height,
             1,
         );
     }
@@ -2368,40 +2567,50 @@ impl App {
         }
         let (prepare_tx, prepare_rx) = mpsc::channel::<PrepareRequest>();
         self.prepare_tx = prepare_tx;
+        let latest = self.latest_search.clone();
         let tx = self.events.clone();
         std::thread::Builder::new()
             .name("prepare-update".into())
             .spawn(move || {
                 background_priority();
-                let mut session = crate::engine::SearchSession::default();
                 while let Ok(mut request) = prepare_rx.recv() {
                     while let Ok(newest) = prepare_rx.try_recv() {
                         request = newest;
                     }
                     let search = request.search;
+                    let stop = SearchStop::new(&latest, search.token);
                     let mut restore = None;
                     let result = background_work(|| {
                         let updated = match &request.previous {
-                            Some((engine, rows)) => search.engine.search_after_update(
+                            Some((engine, rows)) => search.engine.update_order(
                                 engine,
-                                rows,
+                                rows.iter(),
+                                rows.len(),
                                 &search.query,
                                 &search.options,
+                                stop,
                             )?,
                             None => None,
                         };
-                        let result = match updated {
-                            Some(updated) => updated,
-                            None => {
-                                session.search(&search.engine, &search.query, &search.options)?
-                            }
+                        let (rows, elapsed) = match updated {
+                            Some(updated) => (updated.rows, updated.elapsed_ms),
+                            None => InteractiveSearch::default().search(
+                                &search.engine,
+                                &search.query,
+                                &search.options,
+                                stop,
+                            )?,
                         };
+                        stop.check()?;
                         restore = search
                             .restore
                             .as_ref()
-                            .map(|view| view.locate(&search.engine, &result.rows));
-                        Ok((result.rows, result.elapsed_ms))
+                            .map(|view| view.locate(&search.engine, &rows));
+                        Ok((rows, elapsed))
                     });
+                    if stop.stopped() {
+                        continue;
+                    }
                     tx.send(AppEvent::Prepared(Box::new(PreparedUpdate {
                         generation: request.generation,
                         revision: search.revision,
@@ -2655,6 +2864,10 @@ impl App {
         }).expect("watcher owner");
     }
     unsafe fn submit_search(&mut self) {
+        self.latest_search.fetch_add(1, Ordering::Relaxed);
+        self.enqueue_search();
+    }
+    unsafe fn enqueue_search(&mut self) {
         self.settings.query = control_text(self.query);
         self.settings.match_path = SendMessageW(self.path, BM_GETCHECK, 0, 0) != 0;
         self.settings.case_sensitive = SendMessageW(self.case, BM_GETCHECK, 0, 0) != 0;
@@ -2667,11 +2880,6 @@ impl App {
             2 => EntryKind::Folders,
             _ => EntryKind::All,
         };
-        self.highlighter = crate::highlight::Highlighter::new(
-            &self.settings.query,
-            self.settings.mode,
-            self.settings.case_sensitive,
-        );
         self.defer_save();
         self.sequence += 1;
         let Some(engine) = self.engine.clone() else {
@@ -2680,7 +2888,8 @@ impl App {
         self.searching = true;
         self.notice.clear();
         let options = self.search_options();
-        let _ = self.search_tx.send(SearchRequest {
+        let _ = self.search_tx.send(Some(SearchRequest {
+            token: self.latest_search.load(Ordering::Relaxed),
             sequence: self.sequence,
             revision: self.revision,
             engine,
@@ -2691,7 +2900,7 @@ impl App {
                 .as_ref()
                 .filter(|view| view.matches(&self.settings))
                 .cloned(),
-        });
+        }));
         if self.staged_engine.is_some() {
             self.prepare_update();
         }
@@ -2763,6 +2972,7 @@ impl App {
                 .filter(|_| self.rows_current() && self.rows_sequence == Some(self.sequence))
                 .map(|engine| (engine.clone(), self.rows.clone())),
             search: SearchRequest {
+                token: self.latest_search.load(Ordering::Relaxed),
                 sequence: self.sequence,
                 revision: self.revision,
                 engine,
@@ -2822,18 +3032,21 @@ impl App {
             Ok(result) => result,
             Err(error) => {
                 self.notice = error;
-                (Vec::new(), 0.0)
+                (RowOrder::default(), 0.0)
             }
         };
         SendMessageW(self.list, WM_SETREDRAW, 0, 0);
         let old_engine = self.engine.replace(prepared.engine);
-        let old_rows = std::mem::replace(&mut self.rows, Arc::new(rows));
+        let old_rows = std::mem::replace(&mut self.rows, rows);
         self.accessibility_epoch += 1;
         self.staged_engine = None;
         self.revision += 1;
         self.rows_revision = self.revision;
         self.sequence += 1;
+        self.latest_search.fetch_add(1, Ordering::Relaxed);
+        let _ = self.search_tx.send(None);
         self.rows_sequence = completed.then_some(self.sequence);
+        self.update_highlight();
         self.searching = false;
         self.updating = false;
         self.elapsed = elapsed;
@@ -2862,7 +3075,7 @@ impl App {
     }
     unsafe fn submit_automatic_search(&mut self) {
         let notice = std::mem::take(&mut self.notice);
-        self.submit_search();
+        self.enqueue_search();
         self.notice = notice;
     }
     unsafe fn schedule_startup_sync(&mut self) {
@@ -2990,14 +3203,28 @@ impl App {
                 } if sequence == self.sequence && revision == self.revision => {
                     self.searching = false;
                     self.rows_sequence = result.is_ok().then_some(sequence);
-                    SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+                    self.update_highlight();
+                    let simple = restore.is_none()
+                        && !self.list_frozen
+                        && SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) == 0
+                        && SendMessageW(
+                            self.list,
+                            LVM_GETNEXTITEM,
+                            usize::MAX,
+                            LVNI_FOCUSED as isize,
+                        ) < 0
+                        && SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0) == 0;
+                    if !simple {
+                        SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+                    }
+                    let old_count = self.rows.len();
                     match result {
                         Ok((rows, elapsed)) => {
-                            self.rows = Arc::new(rows);
+                            self.rows = rows;
                             self.elapsed = elapsed;
                         }
                         Err(error) => {
-                            self.rows = Arc::new(Vec::new());
+                            self.rows = RowOrder::default();
                             self.notice = error;
                         }
                     }
@@ -3007,13 +3234,30 @@ impl App {
                         .engine
                         .as_ref()
                         .map_or(self.display_total, |engine| engine.index().len());
-                    SendMessageW(
-                        self.list,
-                        LVM_SETITEMCOUNT,
-                        self.rows.len(),
-                        (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
-                    );
-                    self.finish_list_refresh(restore);
+                    if !simple || old_count != self.rows.len() {
+                        SendMessageW(
+                            self.list,
+                            LVM_SETITEMCOUNT,
+                            self.rows.len(),
+                            (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
+                        );
+                    }
+                    if simple {
+                        SetTimer(self.hwnd, ACCESSIBILITY_TIMER, 50, None);
+                        // A search does not change header cells. Repainting
+                        // them for every keystroke is expensive at high DPI.
+                        let mut body = RECT::default();
+                        GetClientRect(self.list, &mut body);
+                        body.top = self.header_height();
+                        RedrawWindow(
+                            self.list,
+                            &body,
+                            null_mut(),
+                            RDW_INVALIDATE | RDW_NOCHILDREN,
+                        );
+                    } else {
+                        self.finish_list_refresh(restore);
+                    }
                     self.schedule_startup_sync();
                 }
                 AppEvent::Updated {
@@ -3116,7 +3360,7 @@ impl App {
                         MapWindowPoints(header, self.list, (&mut column as *mut RECT).cast(), 2);
                         let mut client: RECT = zeroed();
                         GetClientRect(self.list, &mut client);
-                        column.top = client.top;
+                        column.top = self.header_height();
                         column.bottom = client.bottom;
                         InvalidateRect(self.list, &column, 0);
                     }
@@ -3370,6 +3614,50 @@ impl App {
         self.frozen_copies = copies;
         self.list_frozen = true;
     }
+    fn update_highlight(&mut self) {
+        let key = (self.settings.query.clone(), self.search_options());
+        if self.display_revision != self.revision || self.list_frozen {
+            self.display_rows.fill(None);
+            self.recent_viewports.clear();
+            self.display_key = None;
+            self.display_revision = self.revision;
+        }
+        if self.display_key.as_ref() == Some(&key) {
+            return;
+        }
+        let mut cells = self
+            .recent_viewports
+            .iter()
+            .position(|p| p.query == key.0 && p.options == key.1)
+            .and_then(|i| self.recent_viewports.remove(i))
+            .map_or_else(|| [const { None }; 128], |p| p.cells);
+        std::mem::swap(&mut self.display_rows, &mut cells);
+        if let Some((query, options)) = self.display_key.replace(key) {
+            let bytes = size_of::<SavedViewport>()
+                + query.capacity()
+                + cells
+                    .iter()
+                    .flatten()
+                    .map(|r| r.allocated_bytes())
+                    .sum::<usize>();
+            self.recent_viewports.push_back(SavedViewport {
+                query,
+                options,
+                cells,
+                bytes,
+            });
+            let mut total: usize = self.recent_viewports.iter().map(|p| p.bytes).sum();
+            while total > VIEWPORT_CACHE_BYTES || self.recent_viewports.len() > 24 {
+                total -= self.recent_viewports.pop_front().unwrap().bytes;
+            }
+        }
+        self.highlighter = crate::highlight::Highlighter::new(
+            &self.settings.query,
+            self.settings.mode,
+            self.settings.case_sensitive,
+        );
+        self.highlight_path = self.settings.match_path;
+    }
     unsafe fn finish_list_refresh(&mut self, restore: Option<ViewPosition>) {
         SetTimer(self.hwnd, ACCESSIBILITY_TIMER, 50, None);
         SendMessageW(self.list, WM_SETREDRAW, 0, 0);
@@ -3480,7 +3768,7 @@ impl App {
             return;
         }
         if self.engine.is_none() || self.rows_revision != self.revision {
-            self.rows = Arc::new(Vec::new());
+            self.rows = RowOrder::default();
             self.rows_sequence = None;
             self.accessibility_epoch += 1;
             self.rows_revision = self.revision;
@@ -3778,9 +4066,27 @@ impl App {
             return;
         }
         match id {
+            QUERY_FRAME if notification == STN_CLICKED => {
+                SetFocus(self.query);
+            }
+            CLEAR_QUERY if notification == BN_CLICKED => {
+                SetFocus(self.query);
+                // Native edit replacement keeps Ctrl+Z available after a clear.
+                SendMessageW(self.query, EM_SETSEL, 0, -1);
+                SendMessageW(self.query, EM_REPLACESEL, 1, wide("").as_ptr() as isize);
+            }
+            QUERY if notification == EN_SETFOCUS || notification == EN_KILLFOCUS => {
+                InvalidateRect(self.query_frame, null(), 0);
+            }
             QUERY if notification == EN_CHANGE => {
                 let was_empty = self.settings.query.is_empty();
                 self.submit_search();
+                if was_empty != self.settings.query.is_empty() {
+                    ShowWindow(
+                        self.clear_query,
+                        if was_empty { SW_SHOWNA } else { SW_HIDE },
+                    );
+                }
                 if self.resident_active && was_empty && !self.settings.query.is_empty() {
                     SetTimer(self.hwnd, RESIDENT_TIMER, 1, None);
                 }
@@ -3791,6 +4097,34 @@ impl App {
                 self.start_scan(false, false)
             }
             FAST if notification == BN_CLICKED && !self.indexing => self.start_scan(false, true),
+            INDEX_MENU if notification == BN_CLICKED => {
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let mut rect = RECT::default();
+                    GetWindowRect(GetDlgItem(self.hwnd, INDEX_MENU as i32), &mut rect);
+                    for (action, label) in [(REFRESH, "새로고침"), (FAST, "전체 재색인")] {
+                        AppendMenuW(
+                            menu,
+                            MF_STRING | if self.indexing { MF_GRAYED } else { 0 },
+                            action,
+                            wide(label).as_ptr(),
+                        );
+                    }
+                    let action = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+                        rect.left,
+                        rect.bottom,
+                        0,
+                        self.hwnd,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    if matches!(action as usize, REFRESH | FAST) && !self.indexing {
+                        self.start_scan(false, action as usize == FAST);
+                    }
+                }
+            }
             SETTINGS if notification == BN_CLICKED => self.show_settings(),
             _ => {}
         }
@@ -3802,8 +4136,7 @@ impl App {
         let slot = item % self.display_rows.len();
         if let Some(row) = &self.display_rows[slot] {
             if row.item == item
-                && row.epoch == self.accessibility_epoch
-                && row.sequence == self.sequence
+                && (!self.list_frozen || row.epoch == self.accessibility_epoch)
                 && row.frozen == self.list_frozen
             {
                 return Some(Rc::clone(row));
@@ -3825,15 +4158,15 @@ impl App {
         };
         let matches = self
             .highlighter
-            .row_spans(&text[0], &text[1], self.settings.match_path);
+            .row_spans(&text[0], &text[1], self.highlight_path);
         let row = Rc::new(DisplayRow {
             item,
             epoch: self.accessibility_epoch,
-            sequence: self.sequence,
             frozen: self.list_frozen,
             text: text.map(|value| value.encode_utf16().collect()),
             matches,
             labels: Default::default(),
+            image: RefCell::default(),
             icon,
         });
         self.display_rows[slot] = Some(Rc::clone(&row));
@@ -3841,9 +4174,6 @@ impl App {
     }
     unsafe fn notify(&mut self, l: LPARAM) -> LRESULT {
         let header = &*(l as *const NMHDR);
-        if header.code == HDN_ENDTRACKW {
-            self.defer_save();
-        }
         if header.hwndFrom != self.list {
             return 0;
         }
@@ -3959,111 +4289,135 @@ impl App {
                 0
             }
             NM_CUSTOMDRAW => {
-                let draw = &mut *(l as *mut NMLVCUSTOMDRAW);
-                if draw.nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return CDRF_NOTIFYITEMDRAW as isize;
+                let draw = &*(l as *const NMLVCUSTOMDRAW);
+                match draw.nmcd.dwDrawStage {
+                    CDDS_PREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
+                    CDDS_POSTPAINT => {
+                        self.draw_list_tail(draw.nmcd.hdc);
+                        CDRF_DODEFAULT as isize
+                    }
+                    _ => CDRF_DODEFAULT as isize,
                 }
-                if draw.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
-                    draw.clrText = FG;
-                    draw.clrTextBk = if draw.nmcd.dwItemSpec % 2 == 0 {
-                        BG
-                    } else {
-                        0x003b3028
-                    };
-                    return CDRF_NOTIFYSUBITEMDRAW as isize;
-                }
-                if draw.nmcd.dwDrawStage == CDDS_ITEMPREPAINT | CDDS_SUBITEM
-                    && matches!(draw.iSubItem, 0 | 1)
-                {
-                    self.draw_search_cell(draw);
-                    return CDRF_SKIPDEFAULT as isize;
-                }
-                CDRF_DODEFAULT as isize
             }
             _ => 0,
         }
     }
-    unsafe fn draw_search_cell(&mut self, draw: &NMLVCUSTOMDRAW) {
-        let item = draw.nmcd.dwItemSpec;
-        let column = draw.iSubItem as usize;
+
+    // One owner-draw notification per visible row. The native virtual list still
+    // owns scrolling, selection, keyboard navigation, editing and accessibility.
+    unsafe fn draw_result(&mut self, draw: &DRAWITEMSTRUCT) {
+        let item = draw.itemID as usize;
         let Some(row) = self.display_row(item) else {
             return;
         };
-        let dc = draw.nmcd.hdc;
-        let saved = SaveDC(dc);
-        let mut cell = RECT {
-            left: LVIR_BOUNDS as i32,
-            top: column as i32,
-            ..zeroed()
+        let dc = draw.hDC;
+        let bounds = draw.rcItem;
+        let selected = draw.itemState & ODS_SELECTED != 0;
+        let mut client = RECT::default();
+        GetClientRect(self.list, &mut client);
+        let geometry = row_bitmap::LineKey {
+            widths: std::array::from_fn(|i| {
+                SendMessageW(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32
+            }),
+            width: client.right,
+            height: bounds.bottom - bounds.top,
+            icon: (self.icon_list != 0).then(|| row.icon.index(&self.icons)),
         };
-        SendMessageW(
-            self.list,
-            LVM_GETSUBITEMRECT,
-            item,
-            &mut cell as *mut _ as isize,
-        );
-        if column == 0 {
-            cell.right = cell.left + SendMessageW(self.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+        // Selection and focus are native live state. Never bake either into a
+        // cached result or retain an image for a frozen/replaced index.
+        let cached =
+            if !selected && !self.list_frozen && bounds.left == 0 && item < row_bitmap::MAX_LINES {
+                let mut surface = self.paint_surface.take();
+                let painted = row_bitmap::Surface::draw(
+                    &mut surface,
+                    &mut row.image.borrow_mut(),
+                    geometry,
+                    dc,
+                    bounds.top,
+                    |dc, rect| self.paint_cells(dc, rect, &row, geometry, false),
+                );
+                self.paint_surface = surface;
+                painted
+            } else {
+                false
+            };
+        if !cached {
+            self.paint_cells(dc, bounds, &row, geometry, selected);
         }
-        IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom);
-        let state = SendMessageW(
-            self.list,
-            LVM_GETITEMSTATE,
-            item,
-            (LVIS_SELECTED | LVIS_FOCUSED) as isize,
-        ) as u32;
-        let background = if state & LVIS_SELECTED != 0 {
-            0x0065492f
+        if draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+            DrawFocusRect(dc, &bounds);
+        }
+    }
+    unsafe fn paint_cells(
+        &self,
+        dc: HDC,
+        bounds: RECT,
+        row: &DisplayRow,
+        geometry: row_bitmap::LineKey,
+        selected: bool,
+    ) {
+        let saved = SaveDC(dc);
+        let item = row.item;
+        let background = if selected {
+            SELECTION
         } else if item % 2 == 0 {
             BG
         } else {
-            0x003b3028
+            STRIPE
         };
-        let brush = GetStockObject(DC_BRUSH) as HBRUSH;
-        SetDCBrushColor(dc, background);
-        FillRect(dc, &cell, brush);
+        let mut clip = RECT::default();
+        GetClipBox(dc, &mut clip);
+        let stripe = RECT {
+            right: clip.right.max(bounds.right),
+            ..bounds
+        };
+        search_chrome::fill(dc, &stripe, background);
         SelectObject(dc, self.font);
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, FG);
-        let dpi = GetDpiForWindow(self.list).max(96);
-        let pad = (6 * dpi / 96) as i32;
-        let mut label = cell;
-        if column == 0 {
-            let mut icon_rect = RECT {
-                left: LVIR_ICON as i32,
-                ..zeroed()
-            };
-            SendMessageW(
-                self.list,
-                LVM_GETITEMRECT,
-                item,
-                &mut icon_rect as *mut _ as isize,
-            );
-            if self.icon_list != 0 {
-                let mut cx = 0;
-                let mut cy = 0;
-                ImageList_GetIconSize(self.icon_list as _, &mut cx, &mut cy);
-                ImageList_Draw(
-                    self.icon_list as _,
-                    row.icon.index(&self.icons),
-                    dc,
-                    icon_rect.left,
-                    cell.top + (cell.bottom - cell.top - cy) / 2,
-                    ILD_TRANSPARENT,
-                );
+        let pad = (7 * self.dpi / 96) as i32;
+        let mut cell = bounds;
+        for (column, width) in geometry.widths.into_iter().enumerate() {
+            cell.right = cell.left + width;
+            if cell.left >= clip.right {
+                break;
             }
-            label.left = icon_rect.right + pad / 2;
-        } else {
-            label.left += pad;
+            if cell.right > clip.left && cell.right > cell.left {
+                let mut label = cell;
+                label.left += pad;
+                label.right -= pad;
+                if column == 0
+                    && let Some(icon) = geometry.icon
+                {
+                    let (mut cx, mut cy) = (0, 0);
+                    ImageList_GetIconSize(self.icon_list as _, &mut cx, &mut cy);
+                    if label.left + cx <= cell.right {
+                        ImageList_Draw(
+                            self.icon_list as _,
+                            icon,
+                            dc,
+                            label.left,
+                            cell.top + (cell.bottom - cell.top - cy) / 2,
+                            ILD_TRANSPARENT,
+                        );
+                    }
+                    label.left += cx + pad;
+                }
+                if label.right > label.left {
+                    SetTextColor(dc, if column == 0 || selected { FG } else { MUTED });
+                    self.draw_result_label(dc, label, row, column);
+                }
+            }
+            cell.left = cell.right;
         }
-        label.right -= pad;
-        if label.right <= label.left {
-            RestoreDC(dc, saved);
+        RestoreDC(dc, saved);
+    }
+    unsafe fn draw_result_label(&self, dc: HDC, mut label: RECT, row: &DisplayRow, column: usize) {
+        let original = &row.text[column];
+        if original.is_empty() {
             return;
         }
-        let original = &row.text[column];
-        let matches = &row.matches[column];
-        if matches.is_empty() && (original.len() < 48 || original.contains(&0)) {
+        // ExtTextOutW supports at most 8192 code units.
+        if original.len() > 8192 || original.contains(&0) {
             DrawTextW(
                 dc,
                 original.as_ptr(),
@@ -4071,39 +4425,31 @@ impl App {
                 &mut label,
                 LABEL_FLAGS,
             );
-        } else {
-            let mut cell_layout = row.labels[column].borrow_mut();
-            if let Some(layout) = cell_layout.as_ref().filter(|layout| {
-                layout.width == label.right - label.left
-                    && layout.font == self.font
-                    && layout.dpi == dpi
-            }) {
-                let text = layout.shortened.as_deref().unwrap_or(original);
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    text.len() as i32,
-                    &mut label,
-                    LABEL_FLAGS,
-                );
-                layout.draw_highlights(dc, label, text, brush);
-            } else {
-                let layout =
-                    CellTextLayout::first_paint(dc, label, original, matches, self.font, dpi);
-                layout.draw_highlights(
-                    dc,
-                    label,
-                    layout.shortened.as_deref().unwrap_or(original),
-                    brush,
-                );
-                // Two labels per visible row, 128 cached rows. At most 8 MiB
-                // of extra UTF-16 text and glyph extents across the ring.
-                let bytes = layout.shortened.as_deref().map_or(0, std::mem::size_of_val)
-                    + std::mem::size_of_val(&*layout.highlights);
-                *cell_layout = (bytes <= 32 * 1024).then_some(layout);
-            }
+            return;
         }
-        RestoreDC(dc, saved);
+        let mut cached = row.labels[column].borrow_mut();
+        if let Some(layout) = cached.as_ref().filter(|layout| {
+            layout.width == label.right - label.left
+                && layout.font == self.font
+                && layout.dpi == self.dpi
+        }) {
+            layout.paint(dc, label, original, self.text_height);
+        } else {
+            let matches = row.matches.get(column).map_or(&[][..], Vec::as_slice);
+            let layout = CellTextLayout::measure(
+                dc,
+                label,
+                original,
+                matches,
+                self.font,
+                self.dpi,
+                column == 2,
+            );
+            layout.paint(dc, label, original, self.text_height);
+            let bytes = layout.shortened.as_deref().map_or(0, std::mem::size_of_val)
+                + std::mem::size_of_val(&*layout.highlights);
+            *cached = (bytes <= 32 * 1024).then_some(layout);
+        }
     }
     fn row_icon(&mut self, name: &str, dir: bool) -> RowIcon {
         let key = if dir {
@@ -4127,19 +4473,14 @@ impl App {
     }
     unsafe fn sort_indicator(&self) {
         let header = SendMessageW(self.list, LVM_GETHEADER, 0, 0) as HWND;
-        let sorted = match self.settings.sort {
-            SortField::Name => 0,
-            SortField::Path => 1,
-            SortField::Size => 2,
-            SortField::Created => 3,
-            SortField::Modified => 4,
-        };
+        let sorted = search_chrome::sort_column(self.settings.sort);
         for i in 0..5 {
             let mut item = HDITEMW {
                 mask: HDI_FORMAT,
                 ..zeroed()
             };
             SendMessageW(header, HDM_GETITEMW, i, &mut item as *mut _ as isize);
+            let previous = item.fmt;
             item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
             if i == sorted {
                 item.fmt |= if self.settings.descending {
@@ -4148,7 +4489,9 @@ impl App {
                     HDF_SORTUP
                 };
             }
-            SendMessageW(header, HDM_SETITEMW, i, &item as *const _ as isize);
+            if previous != item.fmt {
+                SendMessageW(header, HDM_SETITEMW, i, &item as *const _ as isize);
+            }
         }
     }
     unsafe fn selected(&self) -> Option<usize> {
@@ -4184,6 +4527,12 @@ impl App {
         result
     }
     unsafe fn selected_paths(&self) -> Result<Vec<String>, String> {
+        self.selected_files(|_, path| path)
+    }
+    unsafe fn selected_files<T>(
+        &self,
+        file: impl Fn(usize, String) -> T,
+    ) -> Result<Vec<T>, String> {
         if !self.rows_current() {
             return Err("목록 갱신이 끝난 뒤 다시 선택하세요.".into());
         }
@@ -4191,7 +4540,7 @@ impl App {
         if count > 4096 {
             return Err("파일 작업은 한 번에 4,096개까지 가능합니다. 나누어 선택하세요.".into());
         }
-        let mut paths = Vec::new();
+        let mut paths = Vec::with_capacity(count.max(0) as usize);
         let mut bytes = 0;
         for item in self.selected_items() {
             let path = self
@@ -4201,7 +4550,7 @@ impl App {
             if bytes > 2 * 1024 * 1024 {
                 return Err("경로 합계가 2MiB를 초과했습니다. 나누어 선택하세요.".into());
             }
-            paths.push(path);
+            paths.push(file(self.rows[item] as usize, path));
         }
         Ok(paths)
     }
@@ -4275,27 +4624,17 @@ impl App {
         {
             return Err("파일 작업과 검색 결과 표시가 끝난 뒤 다시 선택해 주세요.".into());
         }
-        let paths = self.selected_paths()?;
-        Ok(self
-            .selected_items()
-            .into_iter()
-            .zip(&paths)
-            .map(|(item, path)| {
-                let entry = self
-                    .engine
-                    .as_ref()
-                    .unwrap()
-                    .index()
-                    .entry(self.rows[item] as usize);
-                crate::file_clipboard::DragFile {
-                    path: path.clone(),
-                    is_dir: entry.is_dir,
-                    size: entry.size,
-                    created: entry.created,
-                    modified: entry.modified,
-                }
-            })
-            .collect())
+        let index = self.engine.as_ref().ok_or("검색 결과가 없습니다.")?.index();
+        self.selected_files(|row, path| {
+            let entry = index.entry(row);
+            crate::file_clipboard::DragFile {
+                path,
+                is_dir: entry.is_dir,
+                size: entry.size,
+                created: entry.created,
+                modified: entry.modified,
+            }
+        })
     }
     unsafe fn drag_files(&mut self) {
         // Background work does not invalidate the displayed snapshot. Capture
@@ -4310,7 +4649,6 @@ impl App {
                 return;
             }
         };
-        let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
         self.drag_active = true;
         self.file_operation_in_progress = true;
         ReleaseCapture();
@@ -4318,17 +4656,17 @@ impl App {
         self.drag_active = false;
         self.file_operation_in_progress = false;
         self.notice = match result {
-            Ok(true) => format!("파일 드롭 전달 완료 · {}개 항목", paths.len()),
+            Ok(true) => format!("파일 드롭 전달 완료 · {}개 항목", files.len()),
             Ok(false) => "파일 드래그를 취소했습니다.".into(),
             Err(error) => error,
         };
         // A target can move some files before cancelling or failing. Recheck
         // captured source paths even if the watcher stopped for an exit request.
         self.file_refresh_pending = true;
-        for path in paths {
+        for file in files {
             self.pending.enqueue(
                 Event::new(EventKind::Remove(notify::event::RemoveKind::Any))
-                    .add_path(PathBuf::from(path)),
+                    .add_path(PathBuf::from(file.path)),
                 self.hwnd as isize,
             );
         }
@@ -4779,10 +5117,11 @@ impl App {
         if self.pending.is_empty() {
             return;
         }
-        let foreground = IsWindowVisible(self.hwnd) != 0
-            && IsIconic(self.hwnd) == 0
-            && GetForegroundWindow() == self.hwnd;
-        let delay = self.pending.delay_ms(foreground);
+        // A visible result list is still in use beside Explorer or a drop target.
+        // Windows can also decline SetForegroundWindow on a tray restore.
+        // Reserve the long batch interval for hidden or minimized windows.
+        let visible = IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
+        let delay = self.pending.delay_ms(visible || self.file_refresh_pending);
         let delay = if self.pending.requires_full_scan(&self.settings.roots) {
             delay.max(self.pending.full_scan_delay_ms())
         } else {
@@ -4804,13 +5143,15 @@ impl App {
                 self.settings.window_pos = Some([r.left as f32, r.top as f32]);
             }
         }
+        self.settings.query = control_text(self.query);
+    }
+    unsafe fn remember_columns(&mut self) {
         for i in 0..5 {
             let width = SendMessageW(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
             if width > 0 {
                 self.settings.column_widths[i] = width;
             }
         }
-        self.settings.query = control_text(self.query);
     }
     unsafe fn update_status(&self) {
         if self.list_frozen && self.notice.is_empty() {
@@ -4821,13 +5162,30 @@ impl App {
             .as_ref()
             .map_or(self.display_total, |engine| engine.index().len());
         let text = if !self.notice.is_empty() {
-            self.notice.clone()
+            if self.notice.starts_with("정규식 오류") {
+                format!("정규식 오류 · {}", search_chrome::regex_error(&self.notice))
+            } else {
+                self.notice.clone()
+            }
         } else {
             format!(
-                "{} / {}개  ·  {:.0}ms  ·  {}{}  ·  {}",
-                self.rows.len(),
-                total,
-                self.elapsed,
+                "{}{} / {}개  ·  {}  ·  {}{}  ·  {}",
+                if self.rows.is_empty()
+                    && !self.settings.query.is_empty()
+                    && !self.searching
+                    && self.engine.is_some()
+                {
+                    "검색 결과 없음 · "
+                } else {
+                    ""
+                },
+                search_chrome::count(self.rows.len()),
+                search_chrome::count(total),
+                if self.elapsed < 1.0 {
+                    "<1 ms".into()
+                } else {
+                    format!("{:.0} ms", self.elapsed)
+                },
                 if !self.updating && !self.indexing && !self.pending.is_empty() {
                     "변경 대기 · 기존 목록 검색 가능"
                 } else {
@@ -4847,13 +5205,20 @@ impl App {
         };
         let selected = SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0);
         let text = if selected > 1 {
-            format!("{selected}개 선택 · {text}")
+            format!("{text} · {selected}개 선택")
         } else {
             text
         };
         if *self.status_text.borrow() != text {
-            SetWindowTextW(self.status, wide(&text).as_ptr());
+            let error_changed = self.status_text.borrow().starts_with("정규식 오류")
+                != text.starts_with("정규식 오류");
+            let accessible = wide(&text);
             *self.status_text.borrow_mut() = text;
+            // SS_OWNERDRAW already requests a redraw for WM_SETTEXT.
+            SetWindowTextW(self.status, accessible.as_ptr());
+            if error_changed {
+                InvalidateRect(self.query_frame, null(), 0);
+            }
         }
     }
     unsafe fn draw_button(&self, l: LPARAM) {
@@ -4892,17 +5257,38 @@ impl App {
             return;
         }
         let active = draw.itemState & ODS_SELECTED != 0;
-        let brush = CreateSolidBrush(if active { 0x00694a36 } else { INPUT_BG });
-        FillRect(draw.hDC, &draw.rcItem, brush);
-        DeleteObject(brush);
-        SetTextColor(draw.hDC, FG);
+        let disabled = draw.itemState & ODS_DISABLED != 0;
+        let hot = draw.itemState & ODS_HOTLIGHT != 0;
+        let surface = if active {
+            SELECTION
+        } else if hot {
+            HOVER
+        } else {
+            INPUT_BG
+        };
+        search_chrome::fill(draw.hDC, &draw.rcItem, surface);
+        SetTextColor(draw.hDC, if disabled { MUTED } else { FG });
         SetBkMode(draw.hDC, TRANSPARENT as i32);
         SelectObject(draw.hDC, self.font);
-        let mut text = wide(&control_text(draw.hwndItem));
         let mut rect = draw.rcItem;
+        let text = if draw.CtlID == INDEX_MENU as u32 {
+            let padding = (10 * self.dpi / 96) as i32;
+            search_chrome::chevron(
+                draw.hDC,
+                rect.right - padding,
+                (rect.top + rect.bottom) / 2,
+                (4 * self.dpi / 96) as i32,
+                true,
+                MUTED,
+            );
+            rect.right -= padding + padding / 2;
+            wide("인덱스")
+        } else {
+            wide(&control_text(draw.hwndItem))
+        };
         DrawTextW(
             draw.hDC,
-            text.as_mut_ptr(),
+            text.as_ptr(),
             -1,
             &mut rect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -5038,7 +5424,7 @@ impl App {
         }
         let mut rect: RECT = zeroed();
         GetWindowRect(self.hwnd, &mut rect);
-        let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+        let scale = self.dpi as f32 / 96.0;
         let mut width = (580.0 * scale) as i32;
         let mut height = (720.0 * scale) as i32;
         let mut x = rect.left + 70;
@@ -5509,17 +5895,36 @@ unsafe extern "system" fn query_subclass(
     w: WPARAM,
     l: LPARAM,
     id: usize,
-    _data: usize,
+    select_on_click: usize,
 ) -> LRESULT {
     if message == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(query_subclass), id);
         return DefSubclassProc(hwnd, message, w, l);
     }
+    if message == WM_LBUTTONDOWN {
+        // Only a click that acquires focus selects all. A second click places
+        // the caret and dragging across the query keeps the native selection.
+        SetWindowSubclass(
+            hwnd,
+            Some(query_subclass),
+            id,
+            (GetFocus() != hwnd) as usize,
+        );
+    }
     let result = DefSubclassProc(hwnd, message, w, l);
-    // Do this after the native edit control has placed its caret. Selecting on
-    // focus alone is undone by the rest of its mouse-click handling.
-    if matches!(message, WM_SETFOCUS | WM_LBUTTONUP) {
+    if message == WM_SETFOCUS {
         SendMessageW(hwnd, EM_SETSEL, 0, -1);
+    } else if message == WM_LBUTTONUP && select_on_click != 0 {
+        let (mut start, mut end) = (0u32, 0u32);
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            &mut start as *mut u32 as usize,
+            &mut end as *mut u32 as isize,
+        );
+        if start == end {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        }
     }
     result
 }
@@ -5626,64 +6031,11 @@ unsafe extern "system" fn list_subclass(
         let notice = &*(l as *const NMHDR);
         if notice.hwndFrom == SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND {
             let app = &*(data as *const App);
-            if notice.code == HDN_ENDTRACKW {
+            if matches!(notice.code, HDN_ENDTRACKW | HDN_DIVIDERDBLCLICKW) {
                 PostMessageW(app.hwnd, HEADER_CHANGED, 0, 0);
             }
             if notice.code == NM_CUSTOMDRAW {
-                let draw = &*(l as *const NMCUSTOMDRAW);
-                if draw.dwDrawStage == CDDS_PREPAINT {
-                    return CDRF_NOTIFYITEMDRAW as isize;
-                }
-                if draw.dwDrawStage == CDDS_ITEMPREPAINT {
-                    FillRect(draw.hdc, &draw.rc, app.input_background);
-                    let edge = CreateSolidBrush(0x00463c34);
-                    FrameRect(draw.hdc, &draw.rc, edge);
-                    DeleteObject(edge);
-                    SetTextColor(draw.hdc, FG);
-                    SetBkMode(draw.hdc, TRANSPARENT as i32);
-                    SelectObject(draw.hdc, app.font);
-                    let text = wide(
-                        ["이름", "폴더 경로", "크기", "생성일", "수정일"]
-                            .get(draw.dwItemSpec)
-                            .copied()
-                            .unwrap_or(""),
-                    );
-                    let mut rect = draw.rc;
-                    rect.left += 7;
-                    rect.right -= 8;
-                    let sorted = match app.settings.sort {
-                        SortField::Name => 0,
-                        SortField::Path => 1,
-                        SortField::Size => 2,
-                        SortField::Created => 3,
-                        SortField::Modified => 4,
-                    };
-                    if sorted == draw.dwItemSpec {
-                        let mut arrow = rect;
-                        arrow.left = arrow.right - 16;
-                        rect.right -= 20;
-                        let text = wide(if app.settings.descending {
-                            "▼"
-                        } else {
-                            "▲"
-                        });
-                        DrawTextW(
-                            draw.hdc,
-                            text.as_ptr(),
-                            -1,
-                            &mut arrow,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
-                    }
-                    DrawTextW(
-                        draw.hdc,
-                        text.as_ptr(),
-                        -1,
-                        &mut rect,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    return CDRF_SKIPDEFAULT as isize;
-                }
+                return app.draw_header(&*(l as *const NMCUSTOMDRAW));
             }
         }
     }
@@ -5729,21 +6081,18 @@ unsafe extern "system" fn combo_subclass(
             info.cbSize = size_of::<COMBOBOXINFO>() as u32;
             if GetComboBoxInfo(hwnd, &mut info) != 0 {
                 FillRect(hdc, &info.rcButton, app.input_background);
-                SetTextColor(hdc, FG);
-                SetBkMode(hdc, TRANSPARENT as i32);
-                SelectObject(hdc, app.font);
-                let text = wide("▾");
-                let mut rect = info.rcButton;
-                DrawTextW(
+                let button = info.rcButton;
+                search_chrome::chevron(
                     hdc,
-                    text.as_ptr(),
-                    -1,
-                    &mut rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    (button.left + button.right) / 2,
+                    (button.top + button.bottom) / 2,
+                    (4 * app.dpi / 96) as i32,
+                    true,
+                    MUTED,
                 );
                 let mut bounds: RECT = zeroed();
                 GetClientRect(hwnd, &mut bounds);
-                let edge = CreateSolidBrush(0x00463c34);
+                let edge = CreateSolidBrush(if GetFocus() == hwnd { ACCENT } else { EDGE });
                 FrameRect(hdc, &bounds, edge);
                 DeleteObject(edge);
             }
@@ -6505,7 +6854,7 @@ mod watcher_tests {
     #[test]
     fn view_identity_survives_row_id_remap_and_duplicate_filenames() {
         let (engine, view) = restored_view_fixture();
-        let new_rows = [1, 2, 0];
+        let new_rows = RowOrder::from(vec![1, 2, 0]);
         let restored = view.locate(&engine, &new_rows);
         assert_eq!(restored.selected, Some(1));
         assert_eq!(restored.selection, vec![1]);
@@ -6533,7 +6882,11 @@ mod watcher_tests {
         selection.sort_unstable();
         view.selection = selection.into();
         view.selection_parents = vec![r"C:\A".into(), r"C:\B".into()].into();
-        assert_eq!(view.locate(&engine, &[1, 2, 0]).selection, vec![1, 2]);
+        assert_eq!(
+            view.locate(&engine, &RowOrder::from(vec![1, 2, 0]))
+                .selection,
+            vec![1, 2]
+        );
     }
     #[test]
     fn sparse_view_restoration_preserves_duplicate_identity_positions_and_filtered_results() {
@@ -6562,7 +6915,7 @@ mod watcher_tests {
                 ..Default::default()
             };
             for query in ["report", "new", "none"] {
-                let rows = engine.search(query, &options).unwrap().rows;
+                let rows = RowOrder::from(engine.search(query, &options).unwrap().rows);
                 let expected = view.locate_by_scan(&engine, &rows);
                 let actual = view.locate_sparse(&engine, &rows);
                 assert_eq!(actual.top, expected.top);
@@ -6594,7 +6947,7 @@ mod watcher_tests {
         let (engine, mut view) = restored_view_fixture();
         view.top = 0;
         view.anchor = None;
-        let restored = view.locate(&engine, &[1, 2, 0]);
+        let restored = view.locate(&engine, &RowOrder::from(vec![1, 2, 0]));
         assert_eq!(restored.top, 0);
     }
     #[test]

@@ -33,7 +33,7 @@ pub(crate) const SELECTION: u32 = WM_APP + 63;
 #[derive(Clone)]
 pub(crate) struct View {
     pub engine: Arc<SearchEngine>,
-    pub rows: Arc<Vec<u32>>,
+    pub rows: crate::engine::RowOrder,
     pub epoch: u64,
     pub top: usize,
     pub visible: usize,
@@ -473,8 +473,10 @@ impl IItemContainerProvider_Impl for Node_Impl {
                 .filter(|&r| r >= start && r < view.rows.len())
         } else if id == UIA_NamePropertyId {
             let name = BSTR::try_from(value)?.to_string();
-            (start..view.rows.len())
-                .find(|&r| view.engine.index().entry(view.rows[r] as usize).name == name)
+            view.rows
+                .iter_from(start)
+                .position(|&r| view.engine.index().entry(r as usize).name == name)
+                .map(|offset| start + offset)
         } else if id == UIA_SelectionItemIsSelectedPropertyId {
             let selected = self.endpoint.selection(&view)?;
             if bool::try_from(value)? {

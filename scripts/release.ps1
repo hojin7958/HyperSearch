@@ -33,17 +33,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }
 cargo build --locked --release --bin hyperfinder -j1
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 $output = Join-Path $PWD "_workspace\releases\$tag"
-New-Item -ItemType Directory -Force -Path $output | Out-Null
+& (Join-Path $PSScriptRoot 'package.ps1') -Version $version
 $executable = Join-Path $output 'Hyperfinder.exe'
-Copy-Item -LiteralPath target\release\hyperfinder.exe -Destination $executable -Force
-$actualVersion = (Get-Item -LiteralPath $executable).VersionInfo.ProductVersion
-if ($actualVersion -ne $version) { throw "Executable version mismatch: $actualVersion / $version" }
+$installer = Join-Path $output 'Hyperfinder-Setup.exe'
 $zip = Join-Path $output "Hyperfinder-$version-Windows-x64.zip"
-Compress-Archive -LiteralPath $executable -DestinationPath $zip -Force
 $checksums = Join-Path $output 'SHA256SUMS.txt'
-@($executable, $zip) | ForEach-Object {
-    '{0}  {1}' -f (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path -Leaf $_)
-} | Set-Content -LiteralPath $checksums -Encoding ascii
 if ($Publish) {
     $branch = git branch --show-current
     git push origin "${branch}:main"
@@ -52,9 +46,10 @@ if ($Publish) {
     if ($LASTEXITCODE -ne 0) { throw 'Tag creation failed.' }
     git push origin "refs/tags/$tag"
     if ($LASTEXITCODE -ne 0) { throw 'Tag push failed.' }
-    # Keep the release hidden until all three files are uploaded.
-    gh release create $tag $executable $zip $checksums --repo $repo --verify-tag --draft --title "Hyperfinder $version" --notes-file $NotesFile
+    # Keep the release hidden until all four files are uploaded.
+    gh release create $tag $installer $executable $zip $checksums --repo $repo --verify-tag --draft --title "Hyperfinder $version" --notes-file $NotesFile
     if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed.' }
+    & (Join-Path $PSScriptRoot 'verify-release.ps1') -Tag $tag
     gh release edit $tag --repo $repo --draft=false --latest
     if ($LASTEXITCODE -ne 0) { throw 'Release publication failed; inspect the draft.' }
 }

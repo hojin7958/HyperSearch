@@ -20,12 +20,12 @@ use windows::{
             },
         },
         UI::Shell::{
-            CFSTR_PASTESUCCEEDED, CFSTR_PERFORMEDDROPEFFECT, CFSTR_PREFERREDDROPEFFECT,
-            Common::ITEMIDLIST, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION,
-            FileOperation, IFileOperation, IFileSystemBindData, IFileSystemBindData_Impl,
-            ILGetSize, IShellItem, IShellItemArray, SHCreateDataObject,
-            SHCreateItemFromParsingName, SHCreateShellItemArrayFromDataObject, SHDoDragDrop,
-            SHParseDisplayName, SIGDN_FILESYSPATH,
+            BHID_DataObject, CFSTR_PASTESUCCEEDED, CFSTR_PERFORMEDDROPEFFECT,
+            CFSTR_PREFERREDDROPEFFECT, Common::ITEMIDLIST, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR,
+            FOF_RENAMEONCOLLISION, FileOperation, IFileOperation, IFileSystemBindData,
+            IFileSystemBindData_Impl, ILGetSize, IShellItem, IShellItemArray, SHCreateDataObject,
+            SHCreateItemFromParsingName, SHCreateShellItemArrayFromDataObject,
+            SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName, SIGDN_FILESYSPATH,
         },
     },
     core::{PCWSTR, implement, w},
@@ -234,28 +234,25 @@ fn prepare_many(paths: &[String], cut: bool) -> Result<IDataObject, String> {
     shell_data(paths, Some(if cut { MOVE } else { COPY }))
 }
 fn shell_data(paths: &[String], effect: Option<u32>) -> Result<IDataObject, String> {
-    shell_data_with_index(paths, effect, &[])
+    shell_data_with_index(paths, effect, |path| (path.as_str(), None))
 }
 fn drag_data(files: &[DragFile]) -> Result<IDataObject, String> {
-    let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
-    shell_data_with_index(&paths, None, files)
+    shell_data_with_index(files, None, |file| (&file.path, Some(file)))
 }
-fn shell_data_with_index(
-    paths: &[String],
+fn shell_data_with_index<T>(
+    items: &[T],
     effect: Option<u32>,
-    files: &[DragFile],
+    entry: impl Fn(&T) -> (&str, Option<&DragFile>),
 ) -> Result<IDataObject, String> {
-    if paths.is_empty()
-        || paths.len() > MAX_PATHS as usize
-        || paths.iter().map(String::len).sum::<usize>() > MAX_PATH_BYTES
+    if items.is_empty()
+        || items.len() > MAX_PATHS as usize
+        || items.iter().map(|item| entry(item).0.len()).sum::<usize>() > MAX_PATH_BYTES
     {
         return Err("파일 작업은 한 번에 1~4,096개 항목, 경로 합계 2MiB까지 가능합니다.".into());
     }
-    let paths = top_level_paths(paths);
-    let indexed: std::collections::HashMap<_, _> = files
-        .iter()
-        .map(|file| (file.path.as_str(), file))
-        .collect();
+    // Filter indices, not path copies. Each surviving path keeps its metadata
+    // even when another directory contains a file with the same name.
+    let selected = top_level_indices(items.iter().map(|item| entry(item).0));
     struct Pidl(*mut ITEMIDLIST);
     impl Drop for Pidl {
         fn drop(&mut self) {
@@ -264,15 +261,15 @@ fn shell_data_with_index(
             }
         }
     }
-    let mut owned = Vec::with_capacity(paths.len());
-    for path in &paths {
+    let mut owned = Vec::with_capacity(selected.len());
+    for &index in &selected {
+        let (path, file) = entry(&items[index]);
         if path.contains('\0') || !Path::new(path).is_absolute() {
             return Err("파일의 전체 경로가 필요합니다.".into());
         }
         let mut pidl = Pidl(std::ptr::null_mut());
-        let context = indexed
-            .get(path.as_str())
-            .map(|file| indexed_bind_context(file))
+        let context = file
+            .map(indexed_bind_context)
             .transpose()
             .map_err(|e| format!("파일 드래그 준비 실패: {e}"))?;
         unsafe {
@@ -287,6 +284,20 @@ fn shell_data_with_index(
         .map_err(|e| format!("파일을 찾을 수 없습니다: {e}"))?;
         owned.push(pidl);
     }
+    let Some(effect) = effect else {
+        // Use Explorer's file data object for dragging. Offering CF_UNICODETEXT
+        // as well makes some editors insert text instead of attaching a file.
+        // Bind the absolute PIDLs we already built from the index, including
+        // selections spanning several folders. No second path lookup is needed.
+        let ids: Vec<_> = owned.iter().map(|id| id.0.cast_const()).collect();
+        return unsafe {
+            SHCreateShellItemArrayFromIDLists(&ids)
+                .and_then(|items| items.BindToHandler(None, &BHID_DataObject))
+        }
+        .map_err(|e| format!("파일 드래그 준비 실패: {e}"));
+    };
+    // Clipboard copy/cut also supports pasting the paths into text editors.
+    let paths: Vec<_> = selected.iter().map(|&i| entry(&items[i]).0).collect();
     let data: IDataObject = unsafe { SHCreateDataObject(None, None, None) }
         .map_err(|e| format!("파일 복사 준비 실패: {e}"))?;
     // A desktop-relative CIDA supports results from different folders too.
@@ -319,13 +330,11 @@ fn shell_data_with_index(
     }
     drop_files.extend_from_slice(&[0, 0]);
     set_bytes(&data, 15, &drop_files)?;
-    if let Some(effect) = effect {
-        set_bytes(
-            &data,
-            registered(CFSTR_PREFERREDDROPEFFECT)?,
-            &effect.to_le_bytes(),
-        )?;
-    }
+    set_bytes(
+        &data,
+        registered(CFSTR_PREFERREDDROPEFFECT)?,
+        &effect.to_le_bytes(),
+    )?;
     let text: Vec<u8> = wide(&paths.join("\r\n"))
         .into_iter()
         .flat_map(u16::to_le_bytes)
@@ -405,17 +414,25 @@ fn path_key(path: &Path) -> String {
         .to_lowercase()
 }
 pub fn top_level_paths(paths: &[String]) -> Vec<String> {
-    let keys: Vec<_> = paths.iter().map(|path| path_key(Path::new(path))).collect();
+    top_level_indices(paths.iter().map(String::as_str))
+        .into_iter()
+        .map(|i| paths[i].clone())
+        .collect()
+}
+fn top_level_indices<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> Vec<usize> {
+    if paths.len() <= 1 {
+        return (0..paths.len()).collect();
+    }
+    let keys: Vec<_> = paths.map(|path| path_key(Path::new(path))).collect();
     let all: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
-    paths
-        .iter()
-        .zip(&keys)
-        .filter_map(|(path, key)| {
+    keys.iter()
+        .enumerate()
+        .filter_map(|(index, key)| {
             let nested = key
                 .match_indices('\\')
                 .any(|(i, _)| all.contains(&key[..i]));
-            (!nested && seen.insert(key.as_str())).then(|| path.clone())
+            (!nested && seen.insert(key.as_str())).then_some(index)
         })
         .collect()
 }
@@ -644,13 +661,65 @@ mod tests {
             assert!(unsafe { data.QueryGetData(&format(13)) }.is_ok());
         }
     }
+    // QueryGetData can advertise delayed formats that GetData cannot
+    // supply. Inspect exactly what an application can actually retrieve.
+    fn assert_file_drop(data: &IDataObject, expected: &[String]) {
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        for id in [1, 13] {
+            // CF_TEXT, CF_UNICODETEXT
+            assert!(unsafe { data.GetData(&format(id)) }.map(Medium).is_err());
+        }
+        let medium = Medium(unsafe { data.GetData(&format(15)) }.unwrap());
+        assert_eq!(medium.0.tymed, TYMED_HGLOBAL.0 as u32);
+        let drop = HDROP(unsafe { medium.0.u.hGlobal.0 });
+        let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+        assert_eq!(count as usize, expected.len());
+        for (i, path) in expected.iter().enumerate() {
+            let size = unsafe { DragQueryFileW(drop, i as u32, None) } as usize;
+            let mut buffer = vec![0; size + 1];
+            let written = unsafe { DragQueryFileW(drop, i as u32, Some(&mut buffer)) };
+            assert_eq!(written as usize, size);
+            assert_eq!(&String::from_utf16(&buffer[..size]).unwrap(), path);
+        }
+    }
+
+    #[test]
+    fn drag_supplies_an_attachment_even_to_text_first_targets() {
+        use windows::Win32::UI::Shell::CFSTR_FILENAMEW;
+        let _ole = Apartment::new().unwrap();
+        let fixture = Fixture::new();
+        let path = fixture.0.join("원본 문서.txt");
+        let paths = vec![path.to_string_lossy().into_owned()];
+        let data = drag_data(&test_drag_files(&paths)).unwrap();
+        assert_file_drop(&data, &paths);
+        // Legacy single-file targets request FileNameW rather than HDROP.
+        let filename = registered(CFSTR_FILENAMEW).unwrap();
+        let medium = Medium(unsafe { data.GetData(&format(filename)) }.unwrap());
+        let expected = wide(&paths[0]);
+        unsafe {
+            let mem = medium.0.u.hGlobal.0;
+            assert!(GlobalSize(mem) >= expected.len() * 2);
+            let ptr = GlobalLock(mem);
+            assert!(!ptr.is_null());
+            let actual = std::slice::from_raw_parts(ptr.cast::<u16>(), expected.len()).to_vec();
+            GlobalUnlock(mem);
+            assert_eq!(actual, expected);
+        }
+        let clipboard = prepare(&path, false).unwrap();
+        assert!(
+            unsafe { clipboard.GetData(&format(13)) }
+                .map(Medium)
+                .is_ok()
+        );
+    }
+
     #[test]
     fn drag_data_keeps_cross_folder_selection_and_leaves_default_effect_to_target() {
         let _ole = Apartment::new().unwrap();
         let fixture = Fixture::new();
         let other = fixture.0.join("다른 폴더");
         std::fs::create_dir(&other).unwrap();
-        let second = other.join("두번째.txt");
+        let second = other.join("원본 문서.txt");
         std::fs::write(&second, b"second fixture").unwrap();
         let paths = vec![
             fixture
@@ -665,8 +734,7 @@ mod tests {
             source_paths(&data).unwrap(),
             paths.iter().map(PathBuf::from).collect::<Vec<_>>()
         );
-        assert!(unsafe { data.QueryGetData(&format(15)) }.is_ok());
-        assert!(unsafe { data.QueryGetData(&format(13)) }.is_ok());
+        assert_file_drop(&data, &paths);
         let preferred = registered(CFSTR_PREFERREDDROPEFFECT).unwrap();
         // Shell's QueryGetData can advertise delayed formats that GetData
         // cannot supply; inspect the actual medium rather than that hint.

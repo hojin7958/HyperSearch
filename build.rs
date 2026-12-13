@@ -49,6 +49,13 @@ fn main() {
             "cargo:rustc-link-arg-bin=hyperfinder=/MANIFESTINPUT:{}",
             main_manifest.display()
         );
+        // Native integration tests need the same Common Controls and per-monitor
+        // DPI behavior as the shipping program (row height and painting differ).
+        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-tests=/MANIFESTINPUT:{}",
+            main_manifest.display()
+        );
         println!("cargo:rerun-if-changed=src/bin/hyperfinder.manifest");
     }
 }

@@ -38,7 +38,7 @@ impl Default for Settings {
             window_pos: None,
             maximized: false,
             query: String::new(),
-            column_widths: [200, 240, 80, 165, 165],
+            column_widths: Self::DEFAULT_COLUMNS,
             match_path: false,
             case_sensitive: false,
             mode: SearchMode::Plain,
@@ -52,6 +52,8 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) const DEFAULT_COLUMNS: [i32; 5] = [200, 240, 80, 165, 165];
+
     pub fn load() -> Self {
         let path = platform::local_data_dir().join("settings.json");
         let mut value = std::fs::read(path)

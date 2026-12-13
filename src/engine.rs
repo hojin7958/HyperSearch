@@ -1,4 +1,8 @@
+#[path = "interactive.rs"]
+mod interactive;
 use crate::model::{EntryView, Index};
+pub use interactive::RowOrder;
+pub(crate) use interactive::{InteractiveSearch, SearchStop};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -53,10 +57,67 @@ impl Default for SearchOptions {
     }
 }
 
-pub struct SearchResult {
-    pub rows: Vec<u32>,
+pub struct SearchResult<R = Vec<u32>> {
+    pub rows: R,
     pub elapsed_ms: f64,
     pub scanned_rows: usize,
+}
+// A pooled name hit can refer to millions of entries. Project it straight
+// into row bits so a broad search never has to collect all the matching IDs
+// just to turn them back into a bitset in the requested sort order.
+enum Hits {
+    Rows(Vec<u32>),
+    Mask { words: Vec<u64>, len: usize },
+}
+impl Hits {
+    fn len(&self) -> usize {
+        match self {
+            Self::Rows(rows) => rows.len(),
+            Self::Mask { len, .. } => *len,
+        }
+    }
+    fn into_rows(self, stop: SearchStop<'_>) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Rows(rows) => Ok(rows),
+            Self::Mask { words, len } => {
+                let mut rows = Vec::with_capacity(len);
+                for (i, mut word) in words.into_iter().enumerate() {
+                    if i % 128 == 0 {
+                        stop.check()?;
+                    }
+                    while word != 0 {
+                        rows.push(i as u32 * 64 + word.trailing_zeros());
+                        word &= word - 1;
+                    }
+                }
+                Ok(rows)
+            }
+        }
+    }
+    fn into_mask(self, total: usize, stop: SearchStop<'_>) -> Result<Vec<u64>, String> {
+        match self {
+            Self::Mask { words, .. } => Ok(words),
+            Self::Rows(rows) => {
+                let mut words = vec![0; total.div_ceil(64)];
+                for chunk in rows.chunks(8192) {
+                    stop.check()?;
+                    for &row in chunk {
+                        words[row as usize / 64] |= 1 << (row % 64);
+                    }
+                }
+                Ok(words)
+            }
+        }
+    }
+}
+
+enum SearchOutput {
+    Flat(SearchResult),
+    Ranked {
+        rows: RowOrder,
+        known: usize,
+        membership: Vec<u64>,
+    },
 }
 const MAX_CANDIDATES: usize = 65_536;
 struct PreviousSearch {
@@ -131,7 +192,7 @@ fn narrows_query(previous: &str, next: &str, mode: SearchMode) -> bool {
 }
 struct SortedRows {
     field: SortField,
-    ids: Vec<u32>,
+    ids: Arc<Vec<u32>>,
     known: usize,
 }
 // Fixed-width keys keep most comparisons inside the array being sorted.
@@ -170,13 +231,40 @@ impl SearchEngine {
     }
     /// Update a completed result of this exact query and ordering. Its unchanged
     /// rows are already sorted, including tie breaks and missing metadata.
-    pub(crate) fn search_after_update(
+    #[cfg(test)]
+    fn search_after_update(
         &self,
         previous: &Self,
         previous_rows: &[u32],
         query: &str,
         options: &SearchOptions,
     ) -> Result<Option<SearchResult>, String> {
+        self.update_order(
+            previous,
+            previous_rows.iter(),
+            previous_rows.len(),
+            query,
+            options,
+            SearchStop::default(),
+        )
+        .map(|result| {
+            result.map(|r| SearchResult {
+                rows: r.rows.iter().copied().collect(),
+                elapsed_ms: r.elapsed_ms,
+                scanned_rows: r.scanned_rows,
+            })
+        })
+    }
+    pub(crate) fn update_order<'a>(
+        &self,
+        previous: &Self,
+        previous_rows: impl Iterator<Item = &'a u32>,
+        previous_len: usize,
+        query: &str,
+        options: &SearchOptions,
+        stop: SearchStop<'_>,
+    ) -> Result<Option<SearchResult<RowOrder>>, String> {
+        stop.check()?;
         let started = Instant::now();
         let Some(changed) = self.index.changed_rows_since(&previous.index) else {
             return Ok(None);
@@ -191,10 +279,16 @@ impl SearchEngine {
         for &row in &changed {
             bits[row as usize / 64] |= 1 << (row % 64);
         }
-        let mut rows = Vec::with_capacity(previous_rows.len() + matches.len());
-        rows.extend(previous_rows.iter().copied().filter(|&row| {
-            (row as usize) < self.index.len() && bits[row as usize / 64] & (1 << (row % 64)) == 0
-        }));
+        let mut rows = Vec::with_capacity(previous_len + matches.len());
+        for (i, &row) in previous_rows.enumerate() {
+            if i % 8192 == 0 {
+                stop.check()?;
+            }
+            if (row as usize) < self.index.len() && bits[row as usize / 64] & (1 << (row % 64)) == 0
+            {
+                rows.push(row);
+            }
+        }
         let compare = |a: u32, b: u32| {
             self.compare_sparse_rows(a as usize, b as usize, options.sort, options.descending)
         };
@@ -212,25 +306,35 @@ impl SearchEngine {
             end = position;
             out_end = destination - 1;
         }
-        // A full ordered result is also the new snapshot's sort cache. Keep
-        // it available when the user types or clears a query after an update.
-        if rows.len() == self.index.len() && rows.len() >= 4096 {
-            if let Ok(mut cache) = self.sorted.try_lock() {
-                if cache.is_empty() {
-                    let field = options.sort;
-                    let known = match field {
-                        SortField::Name | SortField::Path => rows.len(),
-                        _ => rows
-                            .partition_point(|&row| known(self.index.entry(row as usize), field)),
-                    };
-                    let mut ids = rows.clone();
-                    if options.descending {
-                        ids[..known].reverse();
-                    }
-                    cache.push(SortedRows { field, ids, known });
+        stop.check()?;
+        // A full result becomes the new snapshot's canonical order. Keep the
+        // UI and the sort cache on the same allocation across a publication.
+        let rows = if rows.len() == self.index.len() && rows.len() >= 4096 {
+            let mut cache = self.sorted.lock().unwrap_or_else(|e| e.into_inner());
+            let field = options.sort;
+            if let Some(order) = cache.iter().find(|s| s.field == field) {
+                RowOrder::sorted(order, options.descending)
+            } else {
+                let known = match field {
+                    SortField::Name | SortField::Path => rows.len(),
+                    _ => rows.partition_point(|&row| known(self.index.entry(row as usize), field)),
+                };
+                if options.descending {
+                    rows[..known].reverse();
                 }
+                let sorted = SortedRows {
+                    field,
+                    ids: Arc::new(rows),
+                    known,
+                };
+                let view = RowOrder::sorted(&sorted, options.descending);
+                self.reserve_order(&mut cache);
+                cache.push(sorted);
+                view
             }
-        }
+        } else {
+            RowOrder::from(rows)
+        };
         Ok(Some(SearchResult {
             rows,
             scanned_rows: changed.len(),
@@ -244,6 +348,30 @@ impl SearchEngine {
         candidates: Option<&[u32]>,
         ordered: bool,
     ) -> Result<SearchResult, String> {
+        match self.search_interruptible(
+            query,
+            options,
+            candidates,
+            ordered,
+            None,
+            SearchStop::default(),
+            false,
+        )? {
+            SearchOutput::Flat(result) => Ok(result),
+            SearchOutput::Ranked { .. } => unreachable!("flat search requested"),
+        }
+    }
+    fn search_interruptible(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        candidates: Option<&[u32]>,
+        ordered: bool,
+        membership: Option<&[u64]>,
+        stop: SearchStop<'_>,
+        ranked: bool,
+    ) -> Result<SearchOutput, String> {
+        stop.check()?;
         let started = Instant::now();
         // A glob wrapped in stars is a literal substring search, including
         // when the substring occurs in a shared parent directory. A leading
@@ -268,19 +396,22 @@ impl SearchEngine {
         }
         let matcher = Matcher::new(query, options)?;
         let scanned_rows = candidates.map_or(self.index.len(), <[u32]>::len);
-        if candidates.is_none() && matches!(matcher, Matcher::All) && options.kind == EntryKind::All
+        if membership.is_none()
+            && candidates.is_none()
+            && matches!(matcher, Matcher::All)
+            && options.kind == EntryKind::All
         {
             let mut cache = self.sorted.lock().unwrap_or_else(|p| p.into_inner());
-            let sorted = self.sorted_rows(&mut cache, options.sort);
-            let mut rows = sorted.ids.clone();
+            let sorted = self.sorted_rows(&mut cache, options.sort, stop)?;
+            let mut rows = sorted.ids.as_ref().clone();
             if options.descending {
                 rows[..sorted.known].reverse();
             }
-            return Ok(SearchResult {
+            return Ok(SearchOutput::Flat(SearchResult {
                 rows,
                 scanned_rows,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
+            }));
         }
         let ending = WildcardEnding::new(query, options);
         let folders = &self.index.folders;
@@ -310,6 +441,9 @@ impl SearchEngine {
                 .map_init(
                     || MatchScratch::new(&matcher),
                     |scratch, parent| {
+                        if stop.stopped() {
+                            return false;
+                        }
                         scratch.set_parent(&self.index, parent as u32);
                         scratch.matcher.matches(&scratch.path)
                     },
@@ -319,7 +453,14 @@ impl SearchEngine {
         } else {
             None
         };
+        stop.check()?;
+        let eligible = |row: u32| {
+            membership.is_none_or(|bits| bits[row as usize / 64] & (1 << (row % 64)) != 0)
+        };
         let matches = |row: u32, scratch: &mut MatchScratch| {
+            if !eligible(row) || stop.stopped() {
+                return false;
+            }
             let (name, parent, is_dir) = self.index.entries.name_parent_kind(row as usize);
             if (options.kind == EntryKind::Files && is_dir)
                 || (options.kind == EntryKind::Folders && !is_dir)
@@ -351,8 +492,8 @@ impl SearchEngine {
                 scratch.matcher.matches(name)
             }
         };
-        let mut rows: Vec<u32> =
-            if let Some(candidates) = candidates.filter(|rows| rows.len() >= 2048) {
+        let hits = if let Some(candidates) = candidates.filter(|rows| rows.len() >= 2048) {
+            Hits::Rows(
                 candidates
                     .par_chunks(512)
                     .flat_map_iter(|chunk| {
@@ -362,19 +503,28 @@ impl SearchEngine {
                             .copied()
                             .filter(move |&row| matches(row, &mut scratch))
                     })
-                    .collect()
-            } else if let Some(candidates) = candidates {
-                let mut scratch = MatchScratch::new(&matcher);
+                    .collect(),
+            )
+        } else if let Some(candidates) = candidates {
+            let mut scratch = MatchScratch::new(&matcher);
+            Hits::Rows(
                 candidates
                     .iter()
                     .copied()
                     .filter(|&row| matches(row, &mut scratch))
-                    .collect()
-            } else if let Some(rows) =
-                self.search_name_pool(query, options, &matcher, directory_matches.as_deref())
-            {
-                rows
-            } else if self.index.len() >= 100_000 {
+                    .collect(),
+            )
+        } else if let Some(rows) = self.search_name_pool(
+            query,
+            options,
+            &matcher,
+            directory_matches.as_deref(),
+            membership,
+            stop,
+        ) {
+            rows
+        } else if self.index.len() >= 100_000 {
+            Hits::Rows(
                 (0..self.index.len() as u32)
                     .into_par_iter()
                     .with_min_len(8192)
@@ -383,43 +533,67 @@ impl SearchEngine {
                         |scratch, row| matches(row, scratch).then_some(row),
                     )
                     .filter_map(|row| row)
-                    .collect()
-            } else {
-                let mut scratch = MatchScratch::new(&matcher);
+                    .collect(),
+            )
+        } else {
+            let mut scratch = MatchScratch::new(&matcher);
+            Hits::Rows(
                 (0..self.index.len() as u32)
                     .filter(|&row| matches(row, &mut scratch))
-                    .collect()
-            };
+                    .collect(),
+            )
+        };
+        stop.check()?;
         if ordered {
-            return Ok(SearchResult {
-                rows,
+            return Ok(SearchOutput::Flat(SearchResult {
+                rows: hits.into_rows(stop)?,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 scanned_rows,
-            });
+            }));
         }
+        self.order_hits(hits, options, scanned_rows, started, stop, ranked)
+    }
+    fn order_hits(
+        &self,
+        hits: Hits,
+        options: &SearchOptions,
+        scanned_rows: usize,
+        started: Instant,
+        stop: SearchStop<'_>,
+        ranked: bool,
+    ) -> Result<SearchOutput, String> {
         let mut cache = self.sorted.lock().unwrap_or_else(|p| p.into_inner());
         let warm = cache.iter().any(|order| order.field == options.sort);
         // Building an order for millions of unrelated rows delays the first
         // filtered result. A previously built order is cheap to reuse.
-        let use_cache = !rows.is_empty()
-            && ((warm && rows.len() >= 4096) || rows.len() >= self.index.len().div_ceil(2));
+        let count = hits.len();
+        let use_cache =
+            count > 0 && ((warm && count >= 4096) || count >= self.index.len().div_ceil(2));
+        let mut rows;
         if !use_cache {
-            self.sort_rows(&mut rows, options.sort, options.descending);
+            rows = hits.into_rows(stop)?;
+            self.sort_rows_checked(&mut rows, options.sort, options.descending, stop)?;
         } else {
-            let sorted = self.sorted_rows(&mut cache, options.sort);
-            if rows.len() == self.index.len() {
-                rows.copy_from_slice(&sorted.ids);
+            let sorted = self.sorted_rows(&mut cache, options.sort, stop)?;
+            if count == self.index.len() && !ranked {
+                rows = sorted.ids.as_ref().clone();
                 if options.descending {
                     rows[..sorted.known].reverse();
                 }
             } else {
-                let mut included = vec![0u64; self.index.len().div_ceil(64)];
-                for &row in &rows {
-                    included[row as usize / 64] |= 1 << (row % 64);
+                let included = hits.into_mask(self.index.len(), stop)?;
+                if ranked && count > MAX_CANDIDATES {
+                    let (rows, known) =
+                        RowOrder::filtered(sorted, &included, options.descending, stop)?;
+                    return Ok(SearchOutput::Ranked {
+                        rows,
+                        known,
+                        membership: included,
+                    });
                 }
                 let contains = |row: &u32| included[*row as usize / 64] & (1 << (*row % 64)) != 0;
                 let (known, unknown) = sorted.ids.split_at(sorted.known);
-                rows.clear();
+                rows = Vec::with_capacity(count);
                 if options.descending {
                     rows.par_extend(
                         known
@@ -447,11 +621,11 @@ impl SearchEngine {
                 );
             }
         }
-        Ok(SearchResult {
+        Ok(SearchOutput::Flat(SearchResult {
             rows,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             scanned_rows,
-        })
+        }))
     }
     fn search_name_pool(
         &self,
@@ -459,7 +633,9 @@ impl SearchEngine {
         options: &SearchOptions,
         matcher: &Matcher,
         matching_parents: Option<&[bool]>,
-    ) -> Option<Vec<u32>> {
+        membership: Option<&[u64]>,
+        stop: SearchStop<'_>,
+    ) -> Option<Hits> {
         let entries = &self.index.entries;
         if entries.len() < 100_000 {
             return None;
@@ -497,13 +673,59 @@ impl SearchEngine {
                 literal,
                 options.case_sensitive,
                 verify_name.then_some(matcher),
+                stop,
             )?
         };
+        let eligible =
+            |row: usize| membership.is_none_or(|bits| bits[row / 64] & (1 << (row % 64)) != 0);
+        if stop.stopped() {
+            return Some(Hits::Rows(Vec::new()));
+        }
         let kind_matches = |is_dir: bool| match options.kind {
             EntryKind::All => true,
             EntryKind::Files => !is_dir,
             EntryKind::Folders => is_dir,
         };
+        if !bits.is_empty() && !options.match_path {
+            // Each worker writes whole words. Later patches can replace,
+            // append or delete rows, including the last partial word.
+            let mut words = vec![0u64; entries.len().div_ceil(64)];
+            let live = &base.records[..entries.len().min(base.records.len())];
+            words
+                .par_iter_mut()
+                .zip(live.par_chunks(64))
+                .enumerate()
+                .with_min_len(128)
+                .for_each(|(i, (word, records))| {
+                    let eligible = membership.map_or(u64::MAX, |m| m[i]);
+                    if eligible == 0 || stop.stopped() {
+                        return;
+                    }
+                    let mut hits = 0;
+                    for (bit, record) in records.iter().enumerate() {
+                        let offset = record.0[0];
+                        let matched = bits[offset as usize / 256] >> ((offset / 4) % 64);
+                        hits |= (matched & u64::from(kind_matches(record.0[6] & 1 != 0))) << bit;
+                    }
+                    *word = hits & eligible;
+                });
+            if let Some(patches) = patches {
+                for (&row, entry) in patches {
+                    if stop.stopped() {
+                        return Some(Hits::Rows(Vec::new()));
+                    }
+                    let word = &mut words[row / 64];
+                    let bit = 1 << (row % 64);
+                    if eligible(row) && kind_matches(entry.is_dir) && matcher.matches(&entry.name) {
+                        *word |= bit;
+                    } else {
+                        *word &= !bit;
+                    }
+                }
+            }
+            let len = words.iter().map(|w| w.count_ones() as usize).sum();
+            return Some(Hits::Mask { words, len });
+        }
         let by_parent =
             |parent: u32| matching_parents.is_some_and(|parents| parents[parent as usize]);
         let mut rows = Vec::new();
@@ -514,6 +736,9 @@ impl SearchEngine {
                 .enumerate()
                 .with_min_len(8192)
                 .filter_map(|(row, record)| {
+                    if !eligible(row) || stop.stopped() {
+                        return None;
+                    }
                     let offset = record.0[0];
                     let by_name = !bits.is_empty()
                         && bits[offset as usize / 256] & (1u64 << ((offset / 4) % 64)) != 0;
@@ -526,7 +751,8 @@ impl SearchEngine {
             let mut scratch = MatchScratch::new(matcher);
             rows.retain(|row| !patches.contains_key(&(*row as usize)));
             rows.extend(patches.iter().filter_map(|(&row, entry)| {
-                let matches = kind_matches(entry.is_dir)
+                let matches = eligible(row)
+                    && kind_matches(entry.is_dir)
                     && (path_glob
                         || mixed_path_tail.is_some()
                         || by_parent(entry.parent)
@@ -549,37 +775,63 @@ impl SearchEngine {
                     || MatchScratch::new(matcher),
                     |scratch, row| {
                         let (name, parent, _) = entries.name_parent_kind(row as usize);
-                        (by_parent(parent) || scratch.matches_path(&self.index, parent, name))
-                            .then_some(row)
+                        (!stop.stopped()
+                            && (by_parent(parent)
+                                || scratch.matches_path(&self.index, parent, name)))
+                        .then_some(row)
                     },
                 )
                 .filter_map(|row| row)
                 .collect();
         }
-        Some(rows)
+        Some(Hits::Rows(rows))
     }
-    fn sorted_rows<'a>(&self, cache: &'a mut Vec<SortedRows>, field: SortField) -> &'a SortedRows {
+    fn reserve_order(&self, cache: &mut Vec<SortedRows>) {
+        // Retain one alternate order when that array costs at most 16 MiB.
+        let capacity = if self.index.len() <= 4 * 1024 * 1024 {
+            2
+        } else {
+            1
+        };
+        if cache.len() == capacity {
+            cache.remove(0);
+        }
+    }
+    fn sorted_rows<'a>(
+        &self,
+        cache: &'a mut Vec<SortedRows>,
+        field: SortField,
+        stop: SearchStop<'_>,
+    ) -> Result<&'a SortedRows, String> {
+        stop.check()?;
         if let Some(slot) = cache.iter().position(|order| order.field == field) {
             let last = cache.len() - 1;
             cache.swap(slot, last);
         } else {
-            // One alternate order avoids a full re-sort when users switch
-            // between columns. Cap its extra storage at 16 MiB per snapshot.
-            let capacity = if self.index.len() <= 4 * 1024 * 1024 {
-                2
-            } else {
-                1
-            };
-            if cache.len() == capacity {
-                cache.remove(0);
-            }
+            self.reserve_order(cache);
             let mut ids: Vec<u32> = (0..self.index.len() as u32).collect();
-            let known = self.sort_rows(&mut ids, field, false);
-            cache.push(SortedRows { field, ids, known });
+            let known = self.sort_rows_checked(&mut ids, field, false, stop)?;
+            cache.push(SortedRows {
+                field,
+                ids: Arc::new(ids),
+                known,
+            });
         }
-        cache.last().unwrap()
+        Ok(cache.last().unwrap())
     }
+    #[cfg(test)]
     fn sort_rows(&self, rows: &mut [u32], field: SortField, descending: bool) -> usize {
+        self.sort_rows_checked(rows, field, descending, SearchStop::default())
+            .unwrap()
+    }
+    fn sort_rows_checked(
+        &self,
+        rows: &mut [u32],
+        field: SortField,
+        descending: bool,
+        stop: SearchStop<'_>,
+    ) -> Result<usize, String> {
+        stop.check()?;
         // A selective path search can have ten hits in half a million
         // folders. Materialize just those paths until a full order is needed.
         if field == SortField::Path
@@ -601,17 +853,24 @@ impl SearchEngine {
             for (row, (_, id)) in rows.iter_mut().zip(paths) {
                 *row = id;
             }
-            return rows.len();
+            return Ok(rows.len());
         }
         if rows.len() < 4096 {
+            if field == SortField::Path && rows.len() > 1 {
+                self.folder_ranks_checked(stop)?;
+            }
             rows.sort_unstable_by(|&a, &b| self.compare(a as usize, b as usize, field, descending));
-            return if matches!(field, SortField::Name | SortField::Path) {
+            return Ok(if matches!(field, SortField::Name | SortField::Path) {
                 rows.len()
             } else {
                 rows.partition_point(|&row| known(self.index.entry(row as usize), field))
-            };
+            });
         }
-        let ranks = (field == SortField::Path).then(|| self.folder_ranks());
+        let ranks = if field == SortField::Path {
+            Some(self.folder_ranks_checked(stop)?)
+        } else {
+            None
+        };
         let entries = &self.index.entries;
         let (base, patches) = entries.compact_base();
         let entries = if patches.is_none() { base } else { entries };
@@ -656,85 +915,106 @@ impl SearchEngine {
                 }
             })
             .collect();
-        keys.par_sort_unstable_by_key(|k| k.primary);
-        keys.par_chunk_by_mut(|a, b| a.primary == b.primary)
-            .filter(|ties| ties.len() > 1)
-            .for_each(|ties| {
-                ties.par_sort_unstable_by(|a, b| {
-                    a.prefix.cmp(&b.prefix).then_with(|| {
-                        let (an, ap, _) = entries.name_parent_kind(a.row as usize);
-                        let (bn, bp, _) = entries.name_parent_kind(b.row as usize);
-                        let order = if std::ptr::eq(an, bn) {
-                            Ordering::Equal
-                        } else {
-                            case_cmp(an, bn)
-                        };
-                        order
-                            .then_with(|| ap.cmp(&bp))
-                            .then_with(|| a.row.cmp(&b.row))
-                    })
-                });
-            });
+        stop.check()?;
+        if stop.enabled() {
+            primary_sort(&mut keys, stop);
+        } else {
+            keys.par_sort_unstable_by_key(|k| k.primary);
+        }
+        stop.check()?;
+        // Resolve the known/unknown boundary before the tie groups reuse
+        // their primary keys. Missing metadata stays last in both directions.
         let known = if field == SortField::Name {
             keys.len()
         } else {
             keys.partition_point(|key| (key.primary >> 32) as u32 != u32::MAX)
         };
-        for (row, key) in rows.iter_mut().zip(keys) {
-            *row = key.row;
-        }
-        if descending {
-            rows[..known].reverse();
-        }
-        known
+        keys.par_chunk_by_mut(|a, b| a.primary == b.primary)
+            .filter(|ties| ties.len() > 1)
+            .for_each(|ties| sort_ties(ties, entries, stop));
+        stop.check()?;
+        let source = &keys;
+        rows.par_chunks_mut(8192).enumerate().for_each(|(i, out)| {
+            if stop.stopped() {
+                return;
+            }
+            let start = i * 8192;
+            for (i, row) in out.iter_mut().enumerate() {
+                let rank = start + i;
+                let pos = if descending && rank < known {
+                    known - rank - 1
+                } else {
+                    rank
+                };
+                *row = source[pos].row;
+            }
+        });
+        stop.check()?;
+        Ok(known)
     }
     fn folder_ranks(&self) -> &[u32] {
-        self.folder_ranks.get_or_init(|| {
-            let folders = &self.index.folders;
-            // Keep normalized paths in contiguous batches. Sorting borrows
-            // those bytes, with no heap allocation per folder for ASCII paths.
-            const BATCH: usize = 512;
-            let blocks: Vec<_> = (0..folders.len().div_ceil(BATCH))
-                .into_par_iter()
-                .map(|block| {
-                    let first = block * BATCH;
-                    let last = (first + BATCH).min(folders.len());
-                    let mut bytes = Vec::with_capacity((last - first) * 64);
-                    let mut ends = Vec::with_capacity(last - first);
-                    let mut path = String::new();
-                    let mut ancestry = Vec::new();
-                    for id in first..last {
-                        folders.write_path(id, &mut path, &mut ancestry);
-                        if path.is_ascii() {
-                            path.make_ascii_lowercase();
-                            bytes.extend_from_slice(path.as_bytes());
-                        } else {
-                            bytes.extend_from_slice(path.to_lowercase().as_bytes());
-                        }
-                        ends.push(bytes.len());
+        self.folder_ranks_checked(SearchStop::default())
+            .expect("uninterrupted folder ordering")
+    }
+    fn folder_ranks_checked(&self, stop: SearchStop<'_>) -> Result<&[u32], String> {
+        if let Some(ranks) = self.folder_ranks.get() {
+            return Ok(ranks);
+        }
+        stop.check()?;
+        let folders = &self.index.folders;
+        // Keep normalized paths in contiguous batches. Sorting borrows
+        // those bytes, with no heap allocation per folder for ASCII paths.
+        const BATCH: usize = 512;
+        let blocks: Vec<_> = (0..folders.len().div_ceil(BATCH))
+            .into_par_iter()
+            .map(|block| {
+                if stop.stopped() {
+                    return (Vec::new(), Vec::new());
+                }
+                let first = block * BATCH;
+                let last = (first + BATCH).min(folders.len());
+                let mut bytes = Vec::with_capacity((last - first) * 64);
+                let mut ends = Vec::with_capacity(last - first);
+                let mut path = String::new();
+                let mut ancestry = Vec::new();
+                for id in first..last {
+                    folders.write_path(id, &mut path, &mut ancestry);
+                    if path.is_ascii() {
+                        path.make_ascii_lowercase();
+                        bytes.extend_from_slice(path.as_bytes());
+                    } else {
+                        bytes.extend_from_slice(path.to_lowercase().as_bytes());
                     }
-                    (bytes, ends)
-                })
-                .collect();
-            let mut paths = Vec::with_capacity(folders.len());
-            for (bytes, ends) in &blocks {
-                let mut start = 0;
-                for &end in ends {
-                    paths.push((&bytes[start..end], paths.len() as u32));
-                    start = end;
+                    ends.push(bytes.len());
                 }
+                (bytes, ends)
+            })
+            .collect();
+        stop.check()?;
+        let mut paths = Vec::with_capacity(folders.len());
+        for (bytes, ends) in &blocks {
+            let mut start = 0;
+            for &end in ends {
+                paths.push((&bytes[start..end], paths.len() as u32));
+                start = end;
             }
+        }
+        if stop.enabled() {
+            cancellable_sort(&mut paths, &|a, b| a.0.cmp(b.0), stop);
+        } else {
             paths.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
-            let mut ranks = vec![0; paths.len()];
-            let mut rank = 0;
-            for i in 0..paths.len() {
-                if i > 0 && paths[i - 1].0 != paths[i].0 {
-                    rank += 1;
-                }
-                ranks[paths[i].1 as usize] = rank;
+        }
+        stop.check()?;
+        let mut ranks = vec![0; paths.len()];
+        let mut rank = 0;
+        for i in 0..paths.len() {
+            if i > 0 && paths[i - 1].0 != paths[i].0 {
+                rank += 1;
             }
-            Arc::new(ranks)
-        })
+            ranks[paths[i].1 as usize] = rank;
+        }
+        stop.check()?;
+        Ok(self.folder_ranks.get_or_init(|| Arc::new(ranks)))
     }
     pub(crate) fn compare_sparse_rows(
         &self,
@@ -786,6 +1066,143 @@ impl SearchEngine {
         }
     }
 }
+// Once a primary group is isolated its primary key is no longer needed.
+// Store the name offset and parent there so comparisons stay in this small
+// array. Many ties are the same interned filename in different folders.
+fn sort_ties(ties: &mut [SortKey], entries: &crate::model::EntryStore, stop: SearchStop<'_>) {
+    if stop.stopped() {
+        return;
+    }
+    let (base, patches) = entries.compact_base();
+    if patches.is_some() {
+        cancellable_sort(
+            ties,
+            &|a, b| {
+                a.prefix.cmp(&b.prefix).then_with(|| {
+                    let (an, ap, _) = entries.name_parent_kind(a.row as usize);
+                    let (bn, bp, _) = entries.name_parent_kind(b.row as usize);
+                    case_cmp(an, bn)
+                        .then_with(|| ap.cmp(&bp))
+                        .then_with(|| a.row.cmp(&b.row))
+                })
+            },
+            stop,
+        );
+        return;
+    }
+    let first = base.records[ties[0].row as usize].0[0];
+    let mut same_name = true;
+    for key in ties.iter_mut() {
+        let record = &base.records[key.row as usize].0;
+        same_name &= first == record[0];
+        key.primary = (u64::from(record[0]) << 32) | u64::from(record[1]);
+    }
+    let parent_and_row = |key: &SortKey| (key.primary << 32) | u64::from(key.row);
+    if same_name {
+        cancellable_sort(
+            ties,
+            &|a, b| parent_and_row(a).cmp(&parent_and_row(b)),
+            stop,
+        );
+    } else {
+        let compare = |a: &SortKey, b: &SortKey| {
+            a.prefix.cmp(&b.prefix).then_with(|| {
+                let ai = (a.primary >> 32) as u32;
+                let bi = (b.primary >> 32) as u32;
+                let order = if ai == bi {
+                    Ordering::Equal
+                } else {
+                    case_cmp(base.name(ai), base.name(bi))
+                };
+                order.then_with(|| parent_and_row(a).cmp(&parent_and_row(b)))
+            })
+        };
+        cancellable_sort(ties, &compare, stop);
+    }
+}
+
+// Split once around a sampled pivot, checking for replacement at every
+// block. Selecting the exact median on each level scans most keys twice.
+fn split_keys(rows: &mut [SortKey], pivot: u64, stop: SearchStop<'_>) -> usize {
+    if stop.stopped() {
+        return 0;
+    }
+    if rows.len() > 32_768 {
+        let (a, b) = rows.split_at_mut(rows.len() / 2);
+        let (i, j) = rayon::join(|| split_keys(a, pivot, stop), || split_keys(b, pivot, stop));
+        // Swap only the misplaced ranges. The equal keys may land on either side.
+        let len = (a.len() - i).min(j);
+        a[i..i + len].swap_with_slice(&mut b[j - len..j]);
+        return i + j;
+    }
+    let (mut left, mut right) = (0, rows.len());
+    while left < right {
+        while left < right && rows[left].primary < pivot {
+            left += 1;
+        }
+        while left < right && rows[right - 1].primary > pivot {
+            right -= 1;
+        }
+        if left < right {
+            right -= 1;
+            rows.swap(left, right);
+            left += 1;
+        }
+    }
+    left
+}
+fn primary_sort(rows: &mut [SortKey], stop: SearchStop<'_>) {
+    if stop.stopped() {
+        return;
+    }
+    if rows.len() <= 262_144 {
+        rows.par_sort_unstable_by_key(|k| k.primary);
+        return;
+    }
+    let mut sample: [u64; 17] =
+        std::array::from_fn(|i| rows[(2 * i + 1) * rows.len() / 34].primary);
+    sample.sort_unstable();
+    if sample[0] == sample[16]
+        && rows
+            .par_chunks(8192)
+            .all(|chunk| stop.stopped() || chunk.iter().all(|k| k.primary == sample[8]))
+    {
+        return;
+    }
+    let mut split = split_keys(rows, sample[8], stop);
+    if stop.stopped() {
+        return;
+    }
+    if split < rows.len() / 8 || split > rows.len() * 7 / 8 {
+        split = rows.len() / 2;
+        rows.select_nth_unstable_by_key(split, |k| k.primary);
+    }
+    let (left, right) = rows.split_at_mut(split);
+    rayon::join(|| primary_sort(left, stop), || primary_sort(right, stop));
+}
+
+// Partition large orders between cancellation points. Both branches stop
+// before sorting another leaf once the UI publishes a newer sequence.
+fn cancellable_sort<T: Send>(
+    rows: &mut [T],
+    cmp: &(impl Fn(&T, &T) -> Ordering + Sync),
+    stop: SearchStop<'_>,
+) {
+    if stop.stopped() {
+        return;
+    }
+    // Bound each indivisible sort while retaining Rayon's fast parallel sorter inside a leaf.
+    if rows.len() <= 131_072 {
+        rows.par_sort_unstable_by(cmp);
+        return;
+    }
+    let (left, _, right) = rows.select_nth_unstable_by(rows.len() / 2, cmp);
+    rayon::join(
+        || cancellable_sort(left, cmp, stop),
+        || cancellable_sort(right, cmp, stop),
+    );
+}
+
 fn known(entry: EntryView<'_>, field: SortField) -> bool {
     match field {
         SortField::Size => !entry.is_dir && entry.size.is_some(),
@@ -825,7 +1242,26 @@ fn folded_prefix<const N: usize>(name: &str) -> [u8; N] {
     }
     key
 }
-fn case_cmp(a: &str, b: &str) -> Ordering {
+fn case_cmp(mut a: &str, mut b: &str) -> Ordering {
+    while let (Some(left), Some(right)) = (
+        a.as_bytes().first_chunk::<8>(),
+        b.as_bytes().first_chunk::<8>(),
+    ) {
+        if !left.is_ascii() || !right.is_ascii() {
+            break;
+        }
+        if left != right {
+            let (mut aa, mut bb) = (*left, *right);
+            aa.make_ascii_lowercase();
+            bb.make_ascii_lowercase();
+            let cmp = aa.cmp(&bb);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        a = &a[8..];
+        b = &b[8..];
+    }
     // Short ASCII prefixes often decide the comparison, even in Unicode names.
     for (i, (left, right)) in a.bytes().zip(b.bytes()).enumerate() {
         if !left.is_ascii() || !right.is_ascii() {
@@ -888,6 +1324,7 @@ fn matching_name_bits(
     literal: &str,
     case_sensitive: bool,
     verify_name: Option<&Matcher>,
+    stop: SearchStop<'_>,
 ) -> Option<Vec<u64>> {
     let probe = if literal.len() >= 3 {
         Some(
@@ -910,6 +1347,9 @@ fn matching_name_bits(
         .for_each_init(
             || (probe.clone(), verify_name.cloned()),
             |(probe, verify_name), (chunk, words)| {
+                if stop.stopped() {
+                    return;
+                }
                 let start = chunk * WORDS_PER_CHUNK * 256;
                 let end = (start + words.len() * 256).min(base.names.len());
                 let mut header = blocks[blocks.partition_point(|&b| b <= start) - 1];
@@ -973,6 +1413,7 @@ enum Matcher {
     All,
     AsciiLetter(u8),
     AsciiPair([u8; 2]),
+    AsciiTriple([u8; 3]),
     Plain(memchr::memmem::Finder<'static>),
     Wildcard(Vec<u8>),
     Prefix(Vec<u8>),
@@ -1034,21 +1475,20 @@ impl Matcher {
                 .map_err(|e| format!("정규식 오류: {e}"));
         }
         if !options.case_sensitive {
-            // ASCII letters except k and s only fold to their other ASCII
-            // case. The Unicode matcher handles Kelvin sign and long s.
-            if options.mode == SearchMode::Plain && query.len() <= 2 {
+            // Single letters handle their Unicode folds in one scan. For a
+            // longer literal containing K or S, keep the Unicode regex matcher.
+            if options.mode == SearchMode::Plain && query.len() <= 3 {
                 let simple_letter = |b: &u8| {
-                    b.is_ascii_alphabetic() && !matches!(b.to_ascii_lowercase(), b'k' | b's')
+                    b.is_ascii_alphabetic()
+                        && (query.len() == 1 || !matches!(b.to_ascii_lowercase(), b'k' | b's'))
                 };
                 if query.as_bytes().iter().all(simple_letter) {
-                    let bytes = query.as_bytes();
-                    return Ok(if bytes.len() == 1 {
-                        Self::AsciiLetter(bytes[0].to_ascii_lowercase())
-                    } else {
-                        Self::AsciiPair([
-                            bytes[0].to_ascii_lowercase(),
-                            bytes[1].to_ascii_lowercase(),
-                        ])
+                    let lower = u8::to_ascii_lowercase;
+                    return Ok(match query.as_bytes() {
+                        [a] => Self::AsciiLetter(lower(a)),
+                        [a, b] => Self::AsciiPair([lower(a), lower(b)]),
+                        [a, b, c] => Self::AsciiTriple([lower(a), lower(b), lower(c)]),
+                        _ => unreachable!(),
                     });
                 }
             }
@@ -1104,7 +1544,23 @@ impl Matcher {
         match self {
             Self::All => true,
             Self::AsciiLetter(b) => {
-                memchr::memchr2(*b, b.to_ascii_uppercase(), text.as_bytes()).is_some()
+                // A single ASCII letter can also match a long s or Kelvin sign.
+                // Scan once for both cases and the leading byte of that fold.
+                let bytes = text.as_bytes();
+                let extra = match *b {
+                    b'k' => "K".as_bytes(),
+                    b's' => "ſ".as_bytes(),
+                    _ => return memchr::memchr2(*b, b.to_ascii_uppercase(), bytes).is_some(),
+                };
+                memchr::memchr3_iter(*b, b.to_ascii_uppercase(), extra[0], bytes)
+                    .any(|i| bytes[i] != extra[0] || bytes[i..].starts_with(extra))
+            }
+            Self::AsciiTriple([first, second, third]) => {
+                let bytes = text.as_bytes();
+                memchr::memchr2_iter(*first, first.to_ascii_uppercase(), bytes).any(|i| {
+                    matches!(bytes.get(i+1..i+3), Some([b, c])
+                        if b.eq_ignore_ascii_case(second) && c.eq_ignore_ascii_case(third))
+                })
             }
             Self::AsciiPair([first, second]) => {
                 let bytes = text.as_bytes();
@@ -1339,7 +1795,9 @@ mod tests {
             };
             let matcher = Matcher::new(query, &options).unwrap();
             let mut pooled = engine
-                .search_name_pool(query, &options, &matcher, None)
+                .search_name_pool(query, &options, &matcher, None, None, SearchStop::default())
+                .unwrap()
+                .into_rows(SearchStop::default())
                 .unwrap();
             pooled.sort_unstable();
             let expected: Vec<_> = engine
@@ -1607,6 +2065,79 @@ mod tests {
                     expected,
                     "{query} / {case_sensitive}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn primary_partition_orders_every_row_including_pivot_duplicates() {
+        use std::sync::atomic::AtomicU64;
+        let latest = AtomicU64::new(7);
+        let stop = SearchStop::new(&latest, 7);
+        const COUNT: u32 = 524_301;
+        for kind in 0..5 {
+            let mut keys: Vec<_> = (0..COUNT)
+                .map(|row| SortKey {
+                    row,
+                    prefix: 0,
+                    primary: match kind {
+                        0 => u64::from(row),
+                        1 => u64::from(COUNT - row),
+                        2 => u64::from(row % 3),
+                        3 => 42,
+                        _ => u64::from(row.wrapping_mul(2_654_435_761) % 15_529),
+                    },
+                })
+                .collect();
+            primary_sort(&mut keys, stop);
+            assert!(keys.is_sorted_by_key(|k| k.primary));
+            let mut seen = vec![false; COUNT as usize];
+            for key in keys {
+                assert!(!std::mem::replace(&mut seen[key.row as usize], true));
+            }
+        }
+    }
+
+    #[test]
+    fn short_literals_keep_unicode_case_folding() {
+        for query in [
+            "s", "S", "k", "K", "r", "rs", "sk", "Rep", "AbA", "sys", "kEl", "RSK",
+        ] {
+            for case_sensitive in [true, false] {
+                let opts = SearchOptions {
+                    case_sensitive,
+                    ..Default::default()
+                };
+                let actual = Matcher::new(query, &opts).unwrap();
+                let expected = RegexBuilder::new(query)
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                    .unwrap();
+                for text in [
+                    "ſ",
+                    "K",
+                    "KS",
+                    "ſK",
+                    "Rſ",
+                    "ſ.txt",
+                    "Kelvin",
+                    "대문자.S",
+                    "sK",
+                    "ree",
+                    "RReP",
+                    "RſK",
+                    "ſyS",
+                    "보고서aaba",
+                    "Šł–한글",
+                    "Šs",
+                    "–k",
+                ] {
+                    assert_eq!(
+                        actual.matches(text),
+                        expected.is_match(text),
+                        "{query} / {text}"
+                    );
+                }
             }
         }
     }
