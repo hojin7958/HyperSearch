@@ -1,4 +1,4 @@
-//! Compact 28-byte file records, deduplicated names, and shared folder trees.
+//! Compact 24-byte file records, deduplicated names, and shared folder trees.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -39,7 +39,33 @@ impl EntryView<'_> {
 // Splitting size into u32 words avoids u64 alignment padding.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(crate) struct Record(pub(crate) [u32; 7]);
+pub(crate) struct Record(pub(crate) [u32; 6]);
+// QFI still stores seven words per row. The two flag bits share the
+// in-memory parent word (the format permits at most 2 million folders).
+impl Record {
+    const MASK: u32 = (1 << 30) - 1;
+    pub(crate) fn parent(&self) -> u32 {
+        self.0[1] & Self::MASK
+    }
+    pub(crate) fn is_dir(&self) -> bool {
+        self.0[1] & (1 << 30) != 0
+    }
+    fn pack(parent: u32, flags: u32) -> u32 {
+        if parent > Self::MASK || flags > 3 {
+            u32::MAX
+        } else {
+            parent | (flags << 30)
+        }
+    }
+    pub(crate) fn from_disk([name, parent, lo, hi, created, modified, flags]: [u32; 7]) -> Self {
+        // A malformed parent/flag produces a parent rejected by validation.
+        Self([name, Self::pack(parent, flags), lo, hi, created, modified])
+    }
+    pub(crate) fn disk(&self) -> [u32; 7] {
+        let [name, word, lo, hi, created, modified] = self.0;
+        [name, self.parent(), lo, hi, created, modified, word >> 30]
+    }
+}
 const NO_TIME: u32 = u32::MAX;
 const WIDE_TIME: u32 = u32::MAX - 1;
 const NO_NODE: u32 = u32::MAX;
@@ -56,7 +82,7 @@ impl FolderRows {
     fn new(records: &[Record], folders: usize) -> Self {
         let mut starts = vec![0u32; folders + 1];
         for record in records {
-            if let Some(count) = starts[..folders].get_mut(record.0[1] as usize) {
+            if let Some(count) = starts[..folders].get_mut(record.parent() as usize) {
                 *count += 1;
             }
         }
@@ -68,7 +94,7 @@ impl FolderRows {
         let mut rows = vec![0; total as usize];
         // Fill backwards so each end offset becomes a start offset in place.
         for (row, record) in records.iter().enumerate().rev() {
-            if let Some(offset) = starts[..folders].get_mut(record.0[1] as usize) {
+            if let Some(offset) = starts[..folders].get_mut(record.parent() as usize) {
                 *offset -= 1;
                 rows[*offset as usize] = row as u32;
             }
@@ -97,6 +123,7 @@ pub struct EntryStore {
     folder_rows: OnceLock<(u32, Vec<u32>)>,
     rows_by_folder: OnceLock<FolderRows>,
     pub(crate) name_blocks: OnceLock<Vec<usize>>,
+    pub(crate) korean_rows: OnceLock<Box<[u32]>>,
     pub(crate) names_have_separators: OnceLock<bool>,
 }
 impl EntryStore {
@@ -158,8 +185,8 @@ impl EntryStore {
             }
             return base.name_parent_kind(row);
         }
-        let r = &self.records[row].0;
-        (self.name(r[0]), r[1], r[6] & 1 != 0)
+        let record = &self.records[row];
+        (self.name(record.0[0]), record.parent(), record.is_dir())
     }
     pub fn entry(&self, row: usize) -> EntryView<'_> {
         if let Some(base) = &self.base {
@@ -179,11 +206,11 @@ impl EntryStore {
         let r = self.records[row].0;
         EntryView {
             name: self.name(r[0]),
-            parent: r[1],
-            size: (r[6] & 2 != 0).then_some(u64::from(r[2]) | (u64::from(r[3]) << 32)),
+            parent: self.records[row].parent(),
+            size: (r[1] & (1 << 31) != 0).then_some(u64::from(r[2]) | (u64::from(r[3]) << 32)),
             created: self.time(row, false, r[4]),
             modified: self.time(row, true, r[5]),
-            is_dir: r[6] & 1 != 0,
+            is_dir: self.records[row].is_dir(),
         }
     }
     fn time(&self, row: usize, modified: bool, value: u32) -> Option<i64> {
@@ -230,11 +257,12 @@ impl EntryStore {
         self.push_record(entry, name);
     }
     fn push_record(&mut self, entry: EntryView<'_>, name: u32) {
+        self.korean_rows.take();
         let row = self.len();
         let created = self.encode_time(row, false, entry.created);
         let modified = self.encode_time(row, true, entry.modified);
         let size = entry.size.unwrap_or(0);
-        self.records.push(Record([
+        self.records.push(Record::from_disk([
             name,
             entry.parent,
             size as u32,
@@ -261,7 +289,7 @@ impl EntryStore {
         }
         let Some(base) = &self.base else {
             for (row, record) in self.records.iter().enumerate() {
-                if let Some(values) = affected.get(&record.0[1]) {
+                if let Some(values) = affected.get(&record.parent()) {
                     visit(row, self.entry(row), values);
                 }
             }
@@ -341,7 +369,7 @@ impl EntryStore {
                 base.records
                     .iter()
                     .enumerate()
-                    .filter_map(|(row, r)| (r.0[1] == parent).then_some(row as u32))
+                    .filter_map(|(row, r)| (r.parent() == parent).then_some(row as u32))
                     .collect(),
             )
         });
@@ -389,6 +417,7 @@ impl EntryStore {
             }
             return;
         }
+        self.korean_rows.take();
         let mut to = 0;
         let mut wide = Vec::with_capacity(self.wide_times.len());
         for from in 0..self.len() {
@@ -416,7 +445,8 @@ impl EntryStore {
             self.patches.insert(row, entry);
             return;
         }
-        self.records[row].0[1] = parent;
+        let word = &mut self.records[row].0[1];
+        *word = Record::pack(parent, *word >> 30);
     }
     pub fn compact(&mut self) {
         if self.base.is_some() {
@@ -478,7 +508,8 @@ impl EntryStore {
                     .map(|e| 96 + e.name.capacity())
                     .sum::<usize>();
         }
-        self.records.capacity() * 28
+        self.records.capacity() * std::mem::size_of::<Record>()
+            + self.korean_rows.get().map_or(0, |rows| rows.len() * 4)
             + self
                 .name_blocks
                 .get()
@@ -632,6 +663,50 @@ impl IntoIterator for EntryStore {
         }
     }
 }
+/// Short-lived dictionary for bulk MFT projection. An offset is enough:
+/// compare against the authoritative name on every collision. Bound probes
+/// even when many unrelated filenames land in the same bucket.
+pub(crate) struct BulkWriter<'a> {
+    store: &'a mut EntryStore,
+    slots: Vec<u32>,
+}
+impl EntryStore {
+    pub(crate) fn bulk_writer(&mut self, rows: usize, bytes: usize) -> BulkWriter<'_> {
+        self.name_blocks.take();
+        self.names_have_separators.take();
+        self.korean_rows.take();
+        self.intern = None;
+        self.records.reserve_exact(rows);
+        self.names.reserve_exact(bytes * 2 / 3);
+        BulkWriter {
+            store: self,
+            slots: vec![u32::MAX; rows.next_power_of_two()],
+        }
+    }
+}
+impl BulkWriter<'_> {
+    pub(crate) fn push(&mut self, e: EntryView<'_>) {
+        let mut slot = hash_name(0, e.name) as usize & (self.slots.len() - 1);
+        for _ in 0..16 {
+            let offset = self.slots[slot];
+            if offset == u32::MAX {
+                break;
+            }
+            if self.store.name(offset) == e.name {
+                self.store.push_record(e, offset);
+                return;
+            }
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+        let offset = u32::try_from(self.store.names.len()).expect("name pool exceeds 4 GiB");
+        self.store
+            .names
+            .extend_from_slice(&(e.name.len() as u32).to_le_bytes());
+        self.store.names.extend_from_slice(e.name.as_bytes());
+        self.slots[slot] = offset;
+        self.store.push_record(e, offset);
+    }
+}
 pub struct OwnedEntries {
     store: EntryStore,
     row: usize,
@@ -678,6 +753,30 @@ pub struct FolderStore {
     base: Option<Arc<FolderStore>>,
 }
 impl FolderStore {
+    // NTFS names have no embedded separators. Encode a separator with
+    // the child component, so a single node serves as both folder and parent.
+    pub(crate) fn append_ntfs_node(&mut self, parent: u32, separator: bool, name: &str) -> u32 {
+        self.lookup.take();
+        self.intern = None;
+        let id = self.nodes.len() as u32;
+        let offset = self.names.len() as u32;
+        if separator {
+            self.names.push(b'\\');
+        }
+        self.names.extend_from_slice(name.as_bytes());
+        self.nodes.push(FolderNode {
+            parent,
+            offset,
+            len: name.len() as u32 + u32::from(separator),
+        });
+        id
+    }
+    pub(crate) fn publish_ntfs_node(&mut self, node: u32) -> Result<u32, String> {
+        let next = u32::try_from(self.len()).map_err(|_| "NTFS 폴더 수가 너무 많습니다.")?;
+        self.ids.push(node);
+        Ok(next)
+    }
+
     pub fn len(&self) -> usize {
         self.base.as_ref().map_or(0, |b| b.len()) + self.ids.len()
     }
@@ -923,10 +1022,10 @@ impl Index {
     /// Only rows patched in either view (or newly visible at the tail) can
     /// differ when both snapshots still use the same immutable records and paths.
     pub(crate) fn changed_rows_since(&self, previous: &Self) -> Option<Vec<u32>> {
+        // New folder IDs are appended, never assigned to an unchanged row
+        // in the immutable base. Rows using them are in the patch sets below.
         let same_folders =
-            Arc::ptr_eq(self.folders.base.as_ref()?, previous.folders.base.as_ref()?)
-                && self.folders.ids.is_empty()
-                && previous.folders.ids.is_empty();
+            Arc::ptr_eq(self.folders.base.as_ref()?, previous.folders.base.as_ref()?);
         if !same_folders
             || !Arc::ptr_eq(self.entries.base.as_ref()?, previous.entries.base.as_ref()?)
         {
@@ -1133,8 +1232,8 @@ mod tests {
         }
     }
     #[test]
-    fn compact_records_are_28_bytes_and_lossless() {
-        assert_eq!(std::mem::size_of::<Record>(), 28);
+    fn compact_records_are_24_bytes_and_lossless() {
+        assert_eq!(std::mem::size_of::<Record>(), 24);
         let mut index = Index::default();
         index.folders.push("C:\\자료\\".into());
         for time in [None, Some(-1), Some(0), Some(4_294_967_294), Some(i64::MAX)] {

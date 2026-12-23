@@ -11,6 +11,31 @@ use windows_sys::Win32::{
     UI::{Controls::*, WindowsAndMessaging::*},
 };
 
+// Both tests locate the window by PID and set the same process-wide data
+// directory. Keep the two native event loops from claiming each other's HWND.
+static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Generate a genuine 8,000-file burst even on systems where per-file open
+// and close latency would otherwise spread it over several watcher flushes.
+// Probe the main window from the test thread throughout the write workload.
+fn write_burst(folder: &std::path::Path, mut probe: impl FnMut()) {
+    const WRITERS: usize = 16;
+    let write = |n: usize| {
+        std::fs::write(folder.join(format!("burst-{n:05}.txt")), b"burst").unwrap();
+    };
+    std::thread::scope(|scope| {
+        for lane in 1..WRITERS {
+            scope.spawn(move || (lane..8000).step_by(WRITERS).for_each(write));
+        }
+        for n in (0..8000).step_by(WRITERS) {
+            write(n);
+            if n % 32 == 0 {
+                probe();
+            }
+        }
+    });
+}
+
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
@@ -101,6 +126,7 @@ impl Drop for Fixture {
 
 #[test]
 fn hidden_app_reconciles_a_file_storm_and_keeps_watching() {
+    let _window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -117,6 +143,7 @@ fn hidden_app_reconciles_a_file_storm_and_keeps_watching() {
     let settings = Settings {
         roots: vec![root.clone()],
         fast_index: false,
+        check_updates_on_startup: false,
         hotkey: "Ctrl+Alt+Shift+F23".into(),
         ..Settings::default()
     };
@@ -174,16 +201,13 @@ fn hidden_app_reconciles_a_file_storm_and_keeps_watching() {
     let burst_started = Instant::now();
     let mut saw_recovery = false;
     let mut max_response = Duration::ZERO;
-    for n in 0..8000 {
-        std::fs::write(burst.join(format!("burst-{n:05}.txt")), b"burst").unwrap();
-        if n & 31 == 0 {
-            let started = Instant::now();
-            send(window, WM_NULL, 0, 0);
-            max_response = max_response.max(started.elapsed());
-            saw_recovery |=
-                text(status).contains("복구 중") || text(status).contains("폴더 확인 중");
-        }
-    }
+    write_burst(&burst, || {
+        let started = Instant::now();
+        send(window, WM_NULL, 0, 0);
+        max_response = max_response.max(started.elapsed());
+        saw_recovery |= text(status).contains("복구 중") || text(status).contains("폴더 확인 중");
+    });
+    println!("8,000 file burst took {:?}", burst_started.elapsed());
     assert!(
         burst_started.elapsed() < Duration::from_secs(14),
         "fixture was too slow to accumulate overflow"
@@ -265,6 +289,7 @@ fn row_name(window: HWND, list: HWND, row: usize) -> String {
 
 #[test]
 fn million_row_snapshot_keeps_search_and_scrolling_live_during_a_real_file_storm() {
+    let _window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     const SYNTHETIC: usize = 1_000_000;
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -282,6 +307,7 @@ fn million_row_snapshot_keeps_search_and_scrolling_live_during_a_real_file_storm
     let settings = Settings {
         roots: vec![root.clone()],
         fast_index: false,
+        check_updates_on_startup: false,
         sort: SortField::Name,
         hotkey: "Ctrl+Alt+Shift+F22".into(),
         ..Default::default()
@@ -320,9 +346,7 @@ fn million_row_snapshot_keeps_search_and_scrolling_live_during_a_real_file_storm
     send(window, WM_CLOSE, 0, 0);
     let burst = root.join("burst");
     std::fs::create_dir(&burst).unwrap();
-    for n in 0..8000 {
-        std::fs::write(burst.join(format!("burst-{n:05}.txt")), b"burst").unwrap();
-    }
+    write_burst(&burst, || {});
     let expected = initial + 8002;
     let mut max_response = Duration::ZERO;
     let mut latencies = Vec::new();

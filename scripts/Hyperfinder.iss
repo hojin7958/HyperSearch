@@ -41,6 +41,8 @@ Name: "{autoprograms}\Hyperfinder"; Filename: "{app}\Hyperfinder.exe"
 Name: "{autodesktop}\Hyperfinder"; Filename: "{app}\Hyperfinder.exe"; Tasks: desktopicon
 
 [Run]
+; Only updates an older service already registered for this user.
+Filename: "{app}\Hyperfinder.exe"; Parameters: "--sync-installed-indexer"; Flags: waituntilterminated runasoriginaluser
 Filename: "{app}\Hyperfinder.exe"; Description: "{cm:LaunchProgram,Hyperfinder}"; Flags: nowait postinstall skipifsilent; Check: CanLaunch
 
 [CustomMessages]

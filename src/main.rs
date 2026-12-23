@@ -6,6 +6,31 @@ mod indexer_process;
 
 fn main() {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|a| {
+        a == quickfind::resident::UPGRADE_ARG || a == quickfind::resident::SYNC_ARG
+    }) {
+        let mode = args.next().unwrap();
+        let result = if mode == quickfind::resident::SYNC_ARG {
+            quickfind::resident::sync_installed(None)
+        } else {
+            let sid = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_default();
+            let sha = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_default();
+            quickfind::resident::upgrade_registered(&sid, &sha)
+        };
+        if let Err(e) = result {
+            show_error(&format!(
+                "{e}\n기존 설정과 인덱스는 유지됩니다. 설정에서 인덱서 업데이트를 다시 시도하세요."
+            ));
+            std::process::exit(1)
+        }
+        return;
+    }
     if args.peek().is_some_and(|arg| {
         arg == quickfind::resident::SERVICE_ARG
             || arg == quickfind::resident::INSTALL_ARG
@@ -105,13 +130,11 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), String>
             return Err("사용법: Hyperfinder.exe [--root 폴더] [--data-dir 설정폴더]".into());
         }
     }
-    if let Some(directory) = cleanup_dir {
-        updater::cleanup(directory);
-    }
+    let upgraded = cleanup_dir.and_then(updater::cleanup);
     let _instance = platform::single_instance()?;
     let mut settings = Settings::load();
     if !roots.is_empty() {
         settings.roots = roots;
     }
-    native_app::run(settings)
+    native_app::run_after_update(settings, upgraded)
 }

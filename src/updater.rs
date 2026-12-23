@@ -243,14 +243,14 @@ fn get(url: &str, maximum: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-fn verify(bytes: &[u8], expected: &str) -> Result<(), String> {
+pub(crate) fn verify(bytes: &[u8], expected: &str) -> Result<(), String> {
     let digest = sha256(bytes);
     if !digest.eq_ignore_ascii_case(expected) {
         return Err("다운로드 파일의 SHA-256이 일치하지 않습니다. 기존 버전을 유지합니다.".into());
@@ -459,7 +459,11 @@ fn wait_for_parent(pid: u32, target: &Path, ready_event: &str) -> Result<(), Str
     }
 }
 
-fn replace_binary(target: &Path, payload: &Path, digest: &str) -> Result<PathBuf, String> {
+pub(crate) fn replace_binary(
+    target: &Path,
+    payload: &Path,
+    digest: &str,
+) -> Result<PathBuf, String> {
     let bytes = fs::read(payload).map_err(|e| e.to_string())?;
     verify(&bytes, digest)?;
     let id = nonce();
@@ -491,12 +495,13 @@ fn replace_binary(target: &Path, payload: &Path, digest: &str) -> Result<PathBuf
         if replaced != 0 {
             return Ok(backup);
         }
+        let replace_error = std::io::Error::last_os_error();
         // ReplaceFile can leave the original at the backup path on failure.
         if !target.exists() && backup.exists() {
             let _ = fs::rename(&backup, target);
         }
         if started.elapsed() >= Duration::from_secs(10) || !candidate.exists() {
-            let error = std::io::Error::last_os_error();
+            let error = replace_error;
             let _ = fs::remove_file(&candidate);
             return Err(format!(
                 "실행파일을 교체하지 못했습니다: {error}. 앱 폴더 권한과 실행 중인 인덱서·보안 프로그램을 확인하세요."
@@ -567,7 +572,7 @@ fn apply_from_directory(directory: &Path, pid: u32) -> Result<(), String> {
     }
 }
 
-pub fn cleanup(directory: PathBuf) {
+pub fn cleanup(directory: PathBuf) -> Option<String> {
     // Only delete our three known staging files, never recursively delete a path
     // received on the command line. A plan must point at this running EXE.
     let allowed = directory
@@ -582,7 +587,7 @@ pub fn cleanup(directory: PathBuf) {
         .ok()
         .and_then(|b| serde_json::from_slice::<Plan>(&b).ok());
     if !allowed
-        || !plan.is_some_and(|p| {
+        || !plan.as_ref().is_some_and(|p| {
             p.target.canonicalize().is_ok_and(|target| {
                 std::env::current_exe()
                     .ok()
@@ -591,8 +596,13 @@ pub fn cleanup(directory: PathBuf) {
             })
         })
     {
-        return;
+        return None;
     }
+    let digest = plan?.sha256;
+    let current = std::env::current_exe().ok()?;
+    let verified = std::fs::read(current)
+        .ok()
+        .is_some_and(|data| verify(&data, &digest).is_ok());
     std::thread::spawn(move || {
         for _ in 0..100 {
             if fs::remove_file(directory.join("helper.exe")).is_ok()
@@ -604,6 +614,7 @@ pub fn cleanup(directory: PathBuf) {
             std::thread::sleep(Duration::from_millis(100));
         }
     });
+    verified.then_some(digest)
 }
 
 #[cfg(test)]

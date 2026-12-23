@@ -90,6 +90,7 @@ fn json(path: &Path, value: &impl serde::Serialize) {
 fn publish(dir: &Path, root: &Path, generation: u128, names: &[&str]) {
     let mut index = Index::default();
     index.roots = vec![root.to_string_lossy().into_owned()];
+    index.excluded_folders = vec![root.join("skip").to_string_lossy().into_owned()];
     index.folders.push(root.to_string_lossy().into_owned());
     for name in names {
         index.entries.push(Entry {
@@ -105,6 +106,7 @@ fn publish(dir: &Path, root: &Path, generation: u128, names: &[&str]) {
         generation,
         entries: names.len(),
         roots: vec![root.into()],
+        excluded: vec![root.join("skip")],
         updated: quickfind::resident::now(),
         ..Manifest::default()
     };
@@ -157,6 +159,7 @@ fn service_snapshots_start_without_a_scan_and_refresh_while_hidden() {
     }
     let settings = Settings {
         roots: vec![root.clone()],
+        excluded_folders: vec![root.join("skip")],
         fast_index: true,
         check_updates_on_startup: false,
         hotkey: "Ctrl+Alt+Shift+F22".into(),
@@ -279,6 +282,49 @@ fn service_snapshots_start_without_a_scan_and_refresh_while_hidden() {
             .unwrap(),
         before.modified().unwrap()
     );
+    // Hold the service snapshot fixed. No polling of changes.json or directory
+    // scans on startup can account for these rows.
+    let quick_row = |expected: &str| {
+        let start = Instant::now();
+        until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 1 && first_name(list) == expected);
+        assert!(start.elapsed() < Duration::from_secs(1), "{expected}");
+    };
+    let empty = || until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 0);
+    send(query, WM_SETTEXT, 0, wide("live-saved").as_ptr() as isize);
+    empty();
+    let direct = root.join("live-saved.txt");
+    std::fs::create_dir(root.join("skip")).unwrap();
+    std::fs::write(root.join("skip/live-saved-excluded.txt"), b"private").unwrap();
+    std::fs::write(&direct, b"new").unwrap();
+    quick_row("live-saved.txt");
+    let nested = root.join("새 폴더").join("하위");
+    std::fs::create_dir_all(&nested).unwrap();
+    let moved = nested.join("live-saved-이동.txt");
+    std::fs::rename(&direct, &moved).unwrap();
+    quick_row("live-saved-이동.txt");
+    // A checkpoint started before this save must not replace the newer view.
+    publish(
+        &service,
+        &root,
+        3,
+        &["live-saved.txt", "generation-three.txt"],
+    );
+    send(
+        query,
+        WM_SETTEXT,
+        0,
+        wide("generation-three").as_ptr() as isize,
+    );
+    until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 1 && first_name(list) == "generation-three.txt");
+    send(query, WM_SETTEXT, 0, wide("live-saved").as_ptr() as isize);
+    quick_row("live-saved-이동.txt");
+    std::fs::remove_file(&moved).unwrap();
+    empty();
+    let child = nested.join("live-saved-한글.txt");
+    std::fs::write(&child, b"content").unwrap();
+    quick_row("live-saved-한글.txt");
+    std::fs::remove_file(child).unwrap();
+    empty();
     for _ in 0..4 {
         send(window, WM_APP + 3, 0, 0);
         send(window, WM_CLOSE, 0, 0);

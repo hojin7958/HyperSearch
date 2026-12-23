@@ -58,6 +58,9 @@ impl CachedLine {
             colors: colors.into_boxed_slice(),
         })
     }
+    pub(super) fn matches(&self, key: LineKey) -> bool {
+        self.key == key
+    }
     fn decode(&self, pixels: &mut [u32]) {
         pixels.fill(self.background);
         let (blocks, _) = pixels.as_chunks_mut::<4>();
@@ -124,6 +127,96 @@ impl Surface {
     unsafe fn pixels(&mut self) -> &mut [u32] {
         GdiFlush();
         std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
+    }
+
+    // Batch GDI commands on a small DIB before encoding new lines. Flushing
+    // between individual rows is costly on a cold list. Keep a single surface
+    // bounded to 8 x 256 KiB, even with a maximized window or large fonts.
+    pub(super) unsafe fn page(
+        slot: &mut Option<Self>,
+        dest: HDC,
+        lines: &[(i32, Rc<DisplayRow>, LineKey)],
+        paint: impl Fn(HDC, RECT, &DisplayRow, LineKey),
+    ) -> bool {
+        let Some((_, _, key)) = lines.first() else {
+            return true;
+        };
+        let width = (key.width + 3) & !3;
+        let h = key.height;
+        if width <= 0 || h <= 0 || width as usize * h as usize > MAX_LINE_PIXELS {
+            return false;
+        }
+        const BATCH: usize = 8;
+        let height = h * BATCH as i32;
+        if slot
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height)
+        {
+            *slot = Self::new(dest, width, height);
+        }
+        let Some(surface) = slot else { return false };
+        let stride = (width * h) as usize;
+        for group in lines.chunks(BATCH) {
+            let mut missing = 0u32;
+            // Finish any previous BitBlt before overwriting this DIB. Combine
+            // cached pixels and newly rendered rows into one native transfer.
+            let pixels = surface.pixels();
+            for (i, ((_, row, key), slice)) in group
+                .iter()
+                .zip(pixels.chunks_exact_mut(stride))
+                .enumerate()
+            {
+                if let Some(image) = row.image.borrow().as_ref().filter(|img| img.matches(*key)) {
+                    image.decode(slice);
+                } else {
+                    missing |= 1 << i
+                }
+            }
+            if missing != 0 {
+                for (i, (_, row, key)) in group.iter().enumerate() {
+                    if missing & (1 << i) == 0 {
+                        continue;
+                    }
+                    let y = i as i32 * h;
+                    paint(
+                        surface.dc,
+                        RECT {
+                            left: 0,
+                            top: y,
+                            right: width,
+                            bottom: y + h,
+                        },
+                        row,
+                        *key,
+                    );
+                }
+            }
+            if BitBlt(
+                dest,
+                0,
+                group[0].0,
+                key.width,
+                group.len() as i32 * h,
+                surface.dc,
+                0,
+                0,
+                SRCCOPY,
+            ) == 0
+            {
+                return false;
+            }
+            if missing != 0 {
+                let pixels = surface.pixels();
+                for (i, ((_, row, key), slice)) in
+                    group.iter().zip(pixels.chunks_exact(stride)).enumerate()
+                {
+                    if missing & (1 << i) != 0 {
+                        *row.image.borrow_mut() = CachedLine::encode(*key, slice);
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub(super) unsafe fn draw(

@@ -1,8 +1,10 @@
 #[path = "interactive.rs"]
 mod interactive;
+#[path = "query.rs"]
+pub(crate) mod query;
 use crate::model::{EntryView, Index};
 pub use interactive::RowOrder;
-pub(crate) use interactive::{InteractiveSearch, SearchStop};
+pub(crate) use interactive::{InteractiveSearch, SearchStop, WeakOrder};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -168,11 +170,17 @@ fn same_predicate_options(a: &SearchOptions, b: &SearchOptions) -> bool {
         && a.kind == b.kind
 }
 fn narrows_query(previous: &str, next: &str, mode: SearchMode) -> bool {
+    if query::calendar(previous) || query::calendar(next) {
+        return false;
+    }
     if previous == next || previous.is_empty() {
         return true;
     }
     match mode {
-        SearchMode::Plain => next.starts_with(previous),
+        SearchMode::Plain => query::narrows(previous, next, mode),
+        SearchMode::Wildcard if query::extended(previous, mode) || query::extended(next, mode) => {
+            query::narrows(previous, next, mode)
+        }
         SearchMode::Wildcard => {
             let contains_literal = |query: &str| {
                 if query.starts_with('*') && query.ends_with('*') {
@@ -266,10 +274,19 @@ impl SearchEngine {
     ) -> Result<Option<SearchResult<RowOrder>>, String> {
         stop.check()?;
         let started = Instant::now();
+        // Relative dates can change even when no file does.
+        if query::calendar(query) {
+            return Ok(None);
+        }
         let Some(changed) = self.index.changed_rows_since(&previous.index) else {
             return Ok(None);
         };
-        if let Some(ranks) = previous.folder_ranks.get() {
+        // The two overlays can assign the same added ID to different paths.
+        // Only reuse ranks when both folder tables are entirely shared.
+        if self.index.folders.ids.is_empty()
+            && previous.index.folders.ids.is_empty()
+            && let Some(ranks) = previous.folder_ranks.get()
+        {
             self.folder_ranks.get_or_init(|| ranks.clone());
         }
         let mut matches = self
@@ -373,6 +390,153 @@ impl SearchEngine {
     ) -> Result<SearchOutput, String> {
         stop.check()?;
         let started = Instant::now();
+        let expr = query::expression(query, options.mode, options.case_sensitive)?;
+        let (base, patches) = self.index.entries.compact_base();
+        let korean = !options.match_path
+            && options.mode != SearchMode::Regex
+            && expr
+                .as_ref()
+                .map_or_else(|| query::korean(query), |e| e.korean);
+        // Include ALL patched rows: an ASCII base entry may now have a Korean
+        // name, or a deletion may have moved the last row into its slot.
+        let adjusted;
+        let candidates = if candidates.is_none()
+            && korean
+            && let Some(rows) = base.korean_rows.get()
+        {
+            if let Some(patches) = patches {
+                adjusted = rows
+                    .iter()
+                    .copied()
+                    .filter(|&r| {
+                        (r as usize) < self.index.len() && !patches.contains_key(&(r as usize))
+                    })
+                    .chain(patches.keys().map(|&r| r as u32))
+                    .collect::<Vec<_>>();
+                Some(adjusted.as_slice())
+            } else {
+                Some(&rows[..rows.partition_point(|&r| (r as usize) < self.index.len())])
+            }
+        } else {
+            candidates
+        };
+        if let Some(expression) = expr {
+            // An extension describes only the filename. For a broad query,
+            // check each interned name once, then project to eligible files.
+            if candidates.is_none()
+                && !ordered
+                && options.kind != EntryKind::Folders
+                && let Some(ext) = expression.extension_only()
+            {
+                let opts = SearchOptions {
+                    kind: EntryKind::Files,
+                    match_path: false,
+                    mode: SearchMode::Plain,
+                    ..options.clone()
+                };
+                if let Some(hits) = self.search_name_pool("", &opts, ext, None, membership, stop) {
+                    stop.check()?;
+                    return self.order_hits(hits, options, self.index.len(), started, stop, ranked);
+                }
+            }
+            // A positive literal restricts the name pool before the remaining
+            // metadata and text predicates. Patched rows are verified directly.
+            let probe = if !options.match_path && candidates.is_none() && base.len() >= 100_000 {
+                expression.anchor.as_deref().and_then(|literal| {
+                    matching_name_bits(base, literal, options.case_sensitive, None, stop)
+                })
+            } else {
+                None
+            };
+            stop.check()?;
+            let folders = if candidates.is_none()
+                && membership.is_none()
+                && probe.is_none()
+                && self.index.len() >= self.index.folders.len().saturating_mul(2)
+            {
+                expression.folder_mask(&self.index, stop)
+            } else {
+                None
+            };
+            stop.check()?;
+            let scan = |row: u32, scratch: &mut MatchScratch| {
+                let i = row as usize;
+                if stop.stopped() || membership.is_some_and(|m| m[i / 64] & (1 << (i % 64)) == 0) {
+                    return false;
+                }
+                let verified = if let Some(bits) = &probe
+                    && !patches.is_some_and(|p| p.contains_key(&i))
+                {
+                    let offset = base.records[i].0[0] as usize;
+                    if bits.is_empty() || bits[offset / 256] & (1 << ((offset / 4) % 64)) == 0 {
+                        return false;
+                    }
+                    true
+                } else {
+                    false
+                };
+                expression.matches(
+                    &self.index,
+                    self.index.entry(i),
+                    options,
+                    scratch,
+                    verified,
+                    folders.as_deref(),
+                )
+            };
+            let scanned_rows = candidates.map_or(self.index.len(), <[u32]>::len);
+            let hits = if let Some(ids) = candidates {
+                if ids.len() < 2048 {
+                    let mut scratch = MatchScratch::new(&Matcher::All);
+                    Hits::Rows(
+                        ids.iter()
+                            .copied()
+                            .filter(|&id| scan(id, &mut scratch))
+                            .collect(),
+                    )
+                } else {
+                    Hits::Rows(
+                        ids.par_iter()
+                            .with_min_len(512)
+                            .map_init(
+                                || MatchScratch::new(&Matcher::All),
+                                |scratch, &id| scan(id, scratch).then_some(id),
+                            )
+                            .flatten_iter()
+                            .collect(),
+                    )
+                }
+            } else {
+                let words: Vec<u64> = (0..self.index.len().div_ceil(64))
+                    .into_par_iter()
+                    .with_min_len(64)
+                    .map_init(
+                        || MatchScratch::new(&Matcher::All),
+                        |scratch, word| {
+                            let mut bits = 0u64;
+                            if !stop.stopped() && membership.is_none_or(|m| m[word] != 0) {
+                                for row in word * 64..self.index.len().min(word * 64 + 64) {
+                                    bits |= (scan(row as u32, scratch) as u64) << (row % 64);
+                                }
+                            }
+                            bits
+                        },
+                    )
+                    .collect();
+                let len = words.iter().map(|w| w.count_ones() as usize).sum();
+                Hits::Mask { words, len }
+            };
+            stop.check()?;
+            return if ordered {
+                Ok(SearchOutput::Flat(SearchResult {
+                    rows: hits.into_rows(stop)?,
+                    scanned_rows,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
+                }))
+            } else {
+                self.order_hits(hits, options, scanned_rows, started, stop, ranked)
+            };
+        }
         // A glob wrapped in stars is a literal substring search, including
         // when the substring occurs in a shared parent directory. A leading
         // star plus a separator-free suffix can only end in the filename.
@@ -705,7 +869,7 @@ impl SearchEngine {
                     for (bit, record) in records.iter().enumerate() {
                         let offset = record.0[0];
                         let matched = bits[offset as usize / 256] >> ((offset / 4) % 64);
-                        hits |= (matched & u64::from(kind_matches(record.0[6] & 1 != 0))) << bit;
+                        hits |= (matched & u64::from(kind_matches(record.is_dir()))) << bit;
                     }
                     *word = hits & eligible;
                 });
@@ -742,7 +906,7 @@ impl SearchEngine {
                     let offset = record.0[0];
                     let by_name = !bits.is_empty()
                         && bits[offset as usize / 256] & (1u64 << ((offset / 4) % 64)) != 0;
-                    ((by_name || by_parent(record.0[1])) && kind_matches(record.0[6] & 1 != 0))
+                    ((by_name || by_parent(record.parent())) && kind_matches(record.is_dir()))
                         .then_some(row as u32)
                 })
                 .collect();
@@ -916,7 +1080,10 @@ impl SearchEngine {
             })
             .collect();
         stop.check()?;
-        if stop.enabled() {
+        // An opening order can run in one parallel pass while Win32 creates
+        // the controls. Keep bounded cancellation points on later keystrokes
+        // and on larger initial snapshots, which take longer to partition.
+        if stop.enabled() && !(stop.opening() && keys.len() <= 4 * 1024 * 1024) {
             primary_sort(&mut keys, stop);
         } else {
             keys.par_sort_unstable_by_key(|k| k.primary);
@@ -929,9 +1096,7 @@ impl SearchEngine {
         } else {
             keys.partition_point(|key| (key.primary >> 32) as u32 != u32::MAX)
         };
-        keys.par_chunk_by_mut(|a, b| a.primary == b.primary)
-            .filter(|ties| ties.len() > 1)
-            .for_each(|ties| sort_ties(ties, entries, stop));
+        order_ties(&mut keys, entries, stop);
         stop.check()?;
         let source = &keys;
         rows.par_chunks_mut(8192).enumerate().for_each(|(i, out)| {
@@ -1066,6 +1231,43 @@ impl SearchEngine {
         }
     }
 }
+// Split only between equal-key groups. A single leaf walks many tiny
+// groups without a separate Rayon job or a record lookup for every pair.
+fn order_ties(keys: &mut [SortKey], entries: &crate::model::EntryStore, stop: SearchStop<'_>) {
+    if stop.stopped() {
+        return;
+    }
+    if keys.len() > 16384 {
+        let mid = keys.len() / 2;
+        let pivot = keys[mid].primary;
+        let split = if keys[0].primary == pivot {
+            keys.partition_point(|k| k.primary == pivot)
+        } else {
+            keys.partition_point(|k| k.primary < pivot)
+        };
+        if split < keys.len() {
+            let (a, b) = keys.split_at_mut(split);
+            rayon::join(
+                || order_ties(a, entries, stop),
+                || order_ties(b, entries, stop),
+            );
+            return;
+        }
+    }
+    for group in keys.chunk_by_mut(|a, b| a.primary == b.primary) {
+        if group.len() <= 1 {
+            continue;
+        }
+        if group.len() == 2 && group[0].prefix != group[1].prefix {
+            if group[0].prefix > group[1].prefix {
+                group.swap(0, 1)
+            }
+            continue;
+        }
+        sort_ties(group, entries, stop);
+    }
+}
+
 // Once a primary group is isolated its primary key is no longer needed.
 // Store the name offset and parent there so comparisons stay in this small
 // array. Many ties are the same interned filename in different folders.
@@ -1095,7 +1297,8 @@ fn sort_ties(ties: &mut [SortKey], entries: &crate::model::EntryStore, stop: Sea
     for key in ties.iter_mut() {
         let record = &base.records[key.row as usize].0;
         same_name &= first == record[0];
-        key.primary = (u64::from(record[0]) << 32) | u64::from(record[1]);
+        key.primary =
+            (u64::from(record[0]) << 32) | u64::from(base.records[key.row as usize].parent());
     }
     let parent_and_row = |key: &SortKey| (key.primary << 32) | u64::from(key.row);
     if same_name {
@@ -1192,6 +1395,10 @@ fn cancellable_sort<T: Send>(
         return;
     }
     // Bound each indivisible sort while retaining Rayon's fast parallel sorter inside a leaf.
+    if rows.len() <= 128 {
+        rows.sort_unstable_by(cmp);
+        return;
+    }
     if rows.len() <= 131_072 {
         rows.par_sort_unstable_by(cmp);
         return;
@@ -1319,6 +1526,59 @@ impl<'a> WildcardEnding<'a> {
     }
 }
 
+fn invariant_literal(text: &str) -> bool {
+    text.chars().all(|c| {
+        (c.is_ascii() && !c.is_ascii_alphabetic())
+            || matches!(c,'가'..='힣'|'ㄱ'..='ㅣ'|'\u{1100}'..='\u{11ff}')
+    })
+}
+fn ascii_foldable(s: &str) -> bool {
+    s.is_ascii()
+        && !s
+            .bytes()
+            .any(|b| matches!(b.to_ascii_lowercase(), b'k' | b's'))
+}
+// Search for the last byte first. For short literal suffixes this skips
+// unrelated filenames with the same common prefix. K and S keep Unicode
+// matching because Kelvin sign and long s fold to these letters.
+fn find_ascii(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
+    let (&last, head) = pattern.split_last()?;
+    let rest = bytes.get(head.len()..)?;
+    memchr::memchr2_iter(last.to_ascii_lowercase(), last.to_ascii_uppercase(), rest)
+        .find(|&i| bytes[i..i + head.len()].eq_ignore_ascii_case(head))
+}
+#[derive(Clone)]
+enum PoolProbe<'a> {
+    Exact(Arc<memchr::memmem::Finder<'a>>),
+    Ascii(&'a [u8]),
+    Folded(regex::bytes::Regex),
+}
+impl<'a> PoolProbe<'a> {
+    fn new(literal: &'a str, case: bool) -> Option<Self> {
+        if case || invariant_literal(literal) {
+            Some(Self::Exact(Arc::new(memchr::memmem::Finder::new(
+                literal.as_bytes(),
+            ))))
+        } else if literal.len() <= 64 && ascii_foldable(literal) {
+            Some(Self::Ascii(literal.as_bytes()))
+        } else {
+            regex::bytes::RegexBuilder::new(&regex::escape(literal))
+                .case_insensitive(true)
+                .size_limit(8 * 1024 * 1024)
+                .build()
+                .ok()
+                .map(Self::Folded)
+        }
+    }
+    fn locate(&self, bytes: &[u8], at: usize) -> Option<std::ops::Range<usize>> {
+        let (start, len) = match self {
+            Self::Exact(f) => (at + f.find(&bytes[at..])?, f.needle().len()),
+            Self::Ascii(t) => (at + find_ascii(&bytes[at..], t)?, t.len()),
+            Self::Folded(re) => return re.find_at(bytes, at).map(|m| m.range()),
+        };
+        Some(start..start + len)
+    }
+}
 fn matching_name_bits(
     base: &crate::model::EntryStore,
     literal: &str,
@@ -1327,13 +1587,7 @@ fn matching_name_bits(
     stop: SearchStop<'_>,
 ) -> Option<Vec<u64>> {
     let probe = if literal.len() >= 3 {
-        Some(
-            regex::bytes::RegexBuilder::new(&regex::escape(literal))
-                .case_insensitive(!case_sensitive)
-                .size_limit(8 * 1024 * 1024)
-                .build()
-                .ok()?,
-        )
+        Some(PoolProbe::new(literal, case_sensitive)?)
     } else {
         None
     };
@@ -1365,12 +1619,12 @@ fn matching_name_bits(
                     let bytes = &base.names[..search_end];
                     let mut search_at = header;
                     while header < end
-                        && let Some(found) = probe.find_at(bytes, search_at)
+                        && let Some(found) = probe.locate(bytes, search_at)
                     {
                         // Prefixes contain arbitrary binary lengths. If a probe starts
                         // in one, restart at the filename to preserve overlapping hits.
                         let mut name = base.name(header as u32);
-                        while found.start() >= header + 4 + name.len() {
+                        while found.start >= header + 4 + name.len() {
                             header += 4 + name.len();
                             if header >= end {
                                 return;
@@ -1378,11 +1632,11 @@ fn matching_name_bits(
                             name = base.name(header as u32);
                         }
                         let name_end = header + 4 + name.len();
-                        if found.start() < header + 4 {
+                        if found.start < header + 4 {
                             search_at = header + 4;
                             continue;
                         }
-                        if found.end() <= name_end
+                        if found.end <= name_end
                             && verify_name.as_ref().is_none_or(|m| m.matches(name))
                         {
                             include(header);
@@ -1411,10 +1665,12 @@ fn matching_name_bits(
 #[derive(Clone)]
 enum Matcher {
     All,
+    Extensions(Arc<query::Extensions>),
     AsciiLetter(u8),
     AsciiPair([u8; 2]),
     AsciiTriple([u8; 3]),
-    Plain(memchr::memmem::Finder<'static>),
+    Ascii(Box<[u8]>),
+    Plain(Arc<memchr::memmem::Finder<'static>>),
     Wildcard(Vec<u8>),
     Prefix(Vec<u8>),
     Suffix(Vec<u8>),
@@ -1427,6 +1683,7 @@ struct MatchScratch {
     ancestry: Vec<u32>,
     parent: Option<u32>,
     parent_len: usize,
+    folded_parent: String,
 }
 impl MatchScratch {
     fn matches_path(&mut self, index: &Index, parent: u32, name: &str) -> bool {
@@ -1441,7 +1698,20 @@ impl MatchScratch {
             ancestry: Vec::new(),
             parent: None,
             parent_len: 0,
+            folded_parent: String::new(),
         }
+    }
+    fn normalized_parent(&mut self, index: &Index, parent: u32) -> &str {
+        self.set_parent(index, parent);
+        if self.folded_parent.is_empty() {
+            if self.path.is_ascii() && !self.path.contains('/') {
+                self.folded_parent.push_str(&self.path);
+                self.folded_parent.make_ascii_lowercase();
+            } else {
+                self.folded_parent = self.path.replace('/', "\\").to_lowercase();
+            }
+        }
+        &self.folded_parent
     }
     fn set_parent(&mut self, index: &Index, parent: u32) {
         if self.parent == Some(parent) {
@@ -1454,6 +1724,7 @@ impl MatchScratch {
         if !self.path.is_empty() && !self.path.ends_with(['\\', '/']) {
             self.path.push('\\');
         }
+        self.folded_parent.clear();
         self.parent = Some(parent);
         self.parent_len = self.path.len();
     }
@@ -1474,6 +1745,11 @@ impl Matcher {
                 .map(Self::Regex)
                 .map_err(|e| format!("정규식 오류: {e}"));
         }
+        if options.mode == SearchMode::Plain && invariant_literal(query) {
+            return Ok(Self::Plain(Arc::new(
+                memchr::memmem::Finder::new(query.as_bytes()).into_owned(),
+            )));
+        }
         if !options.case_sensitive {
             // Single letters handle their Unicode folds in one scan. For a
             // longer literal containing K or S, keep the Unicode regex matcher.
@@ -1491,6 +1767,9 @@ impl Matcher {
                         _ => unreachable!(),
                     });
                 }
+            }
+            if options.mode == SearchMode::Plain && query.len() <= 64 && ascii_foldable(query) {
+                return Ok(Self::Ascii(query.as_bytes().into()));
             }
             let expression = if options.mode == SearchMode::Wildcard {
                 let mut expression = String::new();
@@ -1526,9 +1805,9 @@ impl Matcher {
                 let trailing = query.ends_with('*');
                 return Ok(match (leading, trailing) {
                     (true, true) if middle.is_empty() => Self::All,
-                    (true, true) => {
-                        Self::Plain(memchr::memmem::Finder::new(middle.as_bytes()).into_owned())
-                    }
+                    (true, true) => Self::Plain(Arc::new(
+                        memchr::memmem::Finder::new(middle.as_bytes()).into_owned(),
+                    )),
                     (true, false) => Self::Suffix(middle.as_bytes().to_vec()),
                     (false, true) => Self::Prefix(middle.as_bytes().to_vec()),
                     (false, false) => Self::Exact(middle.as_bytes().to_vec()),
@@ -1536,13 +1815,14 @@ impl Matcher {
             }
             return Ok(Self::Wildcard(query.as_bytes().to_vec()));
         }
-        Ok(Self::Plain(
+        Ok(Self::Plain(Arc::new(
             memchr::memmem::Finder::new(query.as_bytes()).into_owned(),
-        ))
+        )))
     }
     fn matches(&self, text: &str) -> bool {
         match self {
             Self::All => true,
+            Self::Extensions(set) => set.matches(text),
             Self::AsciiLetter(b) => {
                 // A single ASCII letter can also match a long s or Kelvin sign.
                 // Scan once for both cases and the leading byte of that fold.
@@ -1570,6 +1850,7 @@ impl Matcher {
                         .is_some_and(|b| b.eq_ignore_ascii_case(second))
                 })
             }
+            Self::Ascii(s) => find_ascii(text.as_bytes(), s).is_some(),
             Self::Plain(finder) => finder.find(text.as_bytes()).is_some(),
             Self::Wildcard(pattern) => wildcard(pattern, text),
             Self::Prefix(needle) => text.as_bytes().starts_with(needle),
@@ -1708,6 +1989,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+    #[test]
+    fn sparse_updates_resort_new_parent_ids_even_with_cached_path_ranks() {
+        let base = engine();
+        let overlay = |folder: &str| {
+            let mut index = base.index().as_ref().clone();
+            let id = index.folders.intern_path(folder);
+            index.entries.push(Entry {
+                name: "신규 보고서.txt".into(),
+                parent: id,
+                size: Some(5),
+                modified: None,
+                created: None,
+                is_dir: false,
+            });
+            SearchEngine::new(Arc::new(index))
+        };
+        let before = overlay(r"Z:\old");
+        let after = overlay(r"A:\new");
+        before.folder_ranks();
+        for query in ["", "new", "old", "보고서"] {
+            for descending in [false, true] {
+                let opts = SearchOptions {
+                    sort: SortField::Path,
+                    match_path: true,
+                    descending,
+                    ..Default::default()
+                };
+                let previous = before.search(query, &opts).unwrap();
+                let result = after
+                    .search_after_update(&before, &previous.rows, query, &opts)
+                    .unwrap()
+                    .expect("shared records should not require a full sort");
+                assert_eq!(result.rows, after.search(query, &opts).unwrap().rows);
+            }
+        }
     }
     use crate::model::Entry;
 

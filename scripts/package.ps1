@@ -1,4 +1,7 @@
-param([Parameter(Mandatory)][string]$Version)
+param(
+    [Parameter(Mandatory)][string]$Version,
+    [string]$OutputDirectory
+)
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected x.y.z' }
 $root = Split-Path -Parent $PSScriptRoot
@@ -13,7 +16,11 @@ if (!$compiler) {
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (!$compiler) { throw 'Install Inno Setup 6 with Korean language support.' }
-$output = Join-Path $root "_workspace\releases\v$Version"
+$output = if ($OutputDirectory) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+} else {
+    Join-Path $root "_workspace\releases\v$Version"
+}
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $exe = Join-Path $output 'Hyperfinder.exe'
 $installer = Join-Path $output 'Hyperfinder-Setup.exe'

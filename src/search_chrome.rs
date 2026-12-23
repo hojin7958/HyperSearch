@@ -125,8 +125,12 @@ pub(super) fn regex_error(message: &str) -> &str {
     }
 }
 
+pub(super) fn input_error(notice: &str) -> bool {
+    notice.starts_with("정규식 오류") || notice.starts_with("필터 오류")
+}
+
 impl App {
-    fn px(&self, dip: i32) -> i32 {
+    pub(super) fn px(&self, dip: i32) -> i32 {
         (dip * self.dpi as i32 + 48) / 96
     }
 
@@ -135,7 +139,7 @@ impl App {
         let saved = SaveDC(dc);
         let r = draw.rcItem;
         let active = GetFocus() == self.query || GetFocus() == self.clear_query;
-        let accent = if self.notice.starts_with("정규식 오류") {
+        let accent = if input_error(&self.notice) {
             ERROR_TEXT
         } else if active {
             ACCENT
@@ -282,9 +286,9 @@ impl App {
 
     // Only fit the original defaults. A user's divider drag turns these into
     // explicit widths, which are preserved across resizes and restarts.
-    pub(super) unsafe fn fit_columns(&self, list_width: i32) {
+    pub(super) unsafe fn column_widths(&self, list_width: i32) -> [i32; 5] {
         if self.settings.column_widths != Settings::DEFAULT_COLUMNS {
-            return;
+            return self.settings.column_widths;
         }
         let scale = (self.settings.font_size / 9.0).max(1.0);
         let scaled = |dip: i32| self.px((dip as f32 * scale).round() as i32);
@@ -302,7 +306,13 @@ impl App {
         let spare = (available - widths.iter().sum::<i32>()).max(0);
         widths[0] += spare * 2 / 5;
         widths[1] += spare - spare * 2 / 5;
-        for (i, width) in widths.into_iter().enumerate() {
+        widths
+    }
+    pub(super) unsafe fn fit_columns(&self, list_width: i32) {
+        if self.settings.column_widths != Settings::DEFAULT_COLUMNS {
+            return;
+        }
+        for (i, width) in self.column_widths(list_width).into_iter().enumerate() {
             if SendMessageW(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32 != width {
                 SendMessageW(self.list, LVM_SETCOLUMNWIDTH, i, width as isize);
             }
@@ -354,6 +364,8 @@ impl App {
         let regex = self.notice.starts_with("정규식 오류");
         let (title, detail) = if regex {
             ("정규식을 확인하세요", regex_error(&self.notice))
+        } else if let Some(details) = self.notice.strip_prefix("필터 오류 · ") {
+            ("검색 조건을 확인하세요", details)
         } else if self.engine.is_none() || self.searching || self.list_frozen {
             return;
         } else if !self.settings.query.is_empty() || self.settings.kind != EntryKind::All {
@@ -373,7 +385,17 @@ impl App {
         r.bottom = middle - gap;
         SelectObject(dc, self.font);
         SetBkMode(dc, TRANSPARENT as i32);
-        label(dc, r, title, if regex { ERROR_TEXT } else { FG }, DT_CENTER);
+        label(
+            dc,
+            r,
+            title,
+            if input_error(&self.notice) {
+                ERROR_TEXT
+            } else {
+                FG
+            },
+            DT_CENTER,
+        );
         OffsetRect(&mut r, 0, self.text_height + gap * 2);
         label(dc, r, detail, MUTED, DT_CENTER);
         RestoreDC(dc, saved);
@@ -403,11 +425,7 @@ impl App {
         let gutter = self.px(14);
         r.left += self.px(4);
         r.right -= self.px(4);
-        let color = if first.starts_with("정규식 오류") {
-            ERROR_TEXT
-        } else {
-            FG
-        };
+        let color = if input_error(first) { ERROR_TEXT } else { FG };
         let left =
             |r: RECT, s: &str, color| status_part(dc, r, s, color, self.text_height, false, 0);
         r.left += left(r, first, color) + gutter;

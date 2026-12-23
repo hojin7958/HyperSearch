@@ -286,6 +286,15 @@ impl Shell {
         notify_message: u32,
         shortcut: &str,
     ) -> Result<Self, String> {
+        Self::begin_native(notify_hwnd, notify_message, shortcut)()
+    }
+    // Registration runs on the tray thread. Create the search controls while
+    // Explorer handles NIM_ADD, then join the handshake before showing the GUI.
+    pub(crate) fn begin_native(
+        notify_hwnd: isize,
+        notify_message: u32,
+        shortcut: &str,
+    ) -> impl FnOnce() -> Result<Self, String> + use<> {
         let parsed = parse_hotkey(shortcut);
         let (event_tx, events) = mpsc::channel();
         let (commands, command_rx) = mpsc::channel();
@@ -363,7 +372,9 @@ impl Shell {
             tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &tray);
             state.tray = tray;
-            let _ = ready_tx.send(Ok((hwnd as isize, error)));
+            if ready_tx.send(Ok((hwnd as isize, error))).is_err() {
+                PostQuitMessage(0);
+            }
             let mut message: MSG = std::mem::zeroed();
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&message);
@@ -376,16 +387,18 @@ impl Shell {
             DestroyWindow(hwnd);
             UnregisterClassW(class_name.as_ptr(), instance);
         });
-        let (hwnd, hotkey_error) = ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "트레이 초기화 응답이 없습니다.".to_string())??;
-        Ok(Self {
-            events,
-            commands,
-            hwnd,
-            join: Some(join),
-            hotkey_error,
-        })
+        move || {
+            let (hwnd, hotkey_error) = ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "트레이 초기화 응답이 없습니다.".to_string())??;
+            Ok(Self {
+                events,
+                commands,
+                hwnd,
+                join: Some(join),
+                hotkey_error,
+            })
+        }
     }
     pub fn try_recv(&self) -> Option<ShellEvent> {
         self.events.try_recv().ok()

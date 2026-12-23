@@ -45,10 +45,18 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
+#[path = "panels.rs"]
+mod panels;
+#[path = "preview.rs"]
+mod preview;
 #[path = "row_bitmap.rs"]
 mod row_bitmap;
 #[path = "search_chrome.rs"]
 mod search_chrome;
+#[path = "text_metrics.rs"]
+mod text_metrics;
+#[path = "window_layout.rs"]
+mod window_layout;
 
 // Keep existing window/mutex identifiers compatible with earlier releases.
 const CLASS: &str = "QuickFind.MainWindow";
@@ -58,7 +66,7 @@ const SHELL_EVENT: u32 = WM_APP + 31;
 const HEADER_CHANGED: u32 = WM_APP + 32;
 const WATCH_WORK: u32 = WM_APP + 33;
 const ACCESSIBILITY_CHANGED: u32 = WM_APP + 34;
-const DOWNLOADS_CHANGED: u32 = WM_APP + 35;
+const LOCAL_FILES_CHANGED: u32 = WM_APP + 35;
 const SAVE_TIMER: usize = 1;
 const CHANGE_TIMER: usize = 2;
 const CACHE_TIMER: usize = 3;
@@ -66,6 +74,8 @@ const STARTUP_SYNC_TIMER: usize = 4;
 const ACCESSIBILITY_TIMER: usize = 5;
 const RELEASE_TIMER: usize = 6;
 const RESIDENT_TIMER: usize = 7;
+const IDLE_TIMER: usize = 8;
+const CALENDAR_TIMER: usize = 9;
 const QUERY: usize = 100;
 const REGEX: usize = 101;
 const PATH: usize = 102;
@@ -178,14 +188,25 @@ impl CachedSnapshot {
                 request_id,
                 delta_stamp,
                 downloads: None,
-                result: Ok(engine),
+                result: Ok(ResidentView {
+                    service: engine.index().clone(),
+                    live_revision: 0,
+                    engine,
+                }),
             },
             Self::Waiting => AppEvent::ResidentWaiting { generation },
         }
     }
 }
 
+struct ResidentView {
+    service: Arc<Index>,
+    live_revision: u64,
+    engine: Arc<SearchEngine>,
+}
+
 enum AppEvent {
+    Preview(Arc<AtomicBool>, preview::Content),
     ResidentWaiting {
         generation: u64,
     },
@@ -195,9 +216,10 @@ enum AppEvent {
         request_id: u128,
         delta_stamp: Option<std::time::SystemTime>,
         downloads: Option<Arc<crate::downloads::Listing>>,
-        result: Result<Arc<SearchEngine>, String>,
+        result: Result<ResidentView, String>,
     },
     ResidentInstalled(Result<(), String>),
+    ResidentUpgraded(Result<(), String>),
     Ready {
         generation: u64,
         engine: Arc<SearchEngine>,
@@ -434,6 +456,7 @@ struct CachedRow {
 // Painting, label tips and native text requests share the same UTF-16 cells.
 struct DisplayRow {
     item: usize,
+    source_row: Option<u32>,
     epoch: u64,
     frozen: bool,
     text: [Vec<u16>; 5],
@@ -445,6 +468,7 @@ struct DisplayRow {
 type Viewport = [Option<Rc<DisplayRow>>; 128];
 const VIEWPORT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 struct SavedViewport {
+    order: Option<crate::engine::WeakOrder>,
     query: String,
     options: SearchOptions,
     cells: Viewport,
@@ -481,6 +505,7 @@ impl DisplayRow {
                 .sum::<usize>()
     }
 }
+#[derive(Clone)]
 struct CellTextLayout {
     font: HFONT,
     dpi: u32,
@@ -566,11 +591,17 @@ impl CellTextLayout {
     unsafe fn paint(&self, dc: HDC, label: RECT, original: &[u16], height: i32) {
         let top = label.top + (label.bottom - label.top - height) / 2;
         let text = self.shortened.as_deref().unwrap_or(original);
+        let mut glyphs = [0u16; 512];
+        let (text, format) = if text_metrics::glyphs(dc, text, &mut glyphs) {
+            (&glyphs[..text.len()], ETO_GLYPH_INDEX)
+        } else {
+            (text, 0)
+        };
         ExtTextOutW(
             dc,
             label.left + self.x_offset,
             top,
-            ETO_CLIPPED,
+            ETO_CLIPPED | format,
             &label,
             text.as_ptr(),
             text.len() as u32,
@@ -593,7 +624,7 @@ impl CellTextLayout {
                     dc,
                     label.left,
                     top,
-                    ETO_OPAQUE | ETO_CLIPPED,
+                    ETO_OPAQUE | ETO_CLIPPED | format,
                     &highlight,
                     text.as_ptr(),
                     text.len() as u32,
@@ -1009,6 +1040,10 @@ impl WatchBatch {
                 }
             }
         }
+        // Every scope is known up front. Deduplicate first, then check each
+        // ancestor against the hash table instead of scanning all siblings for
+        // every notification while the UI is waiting for the inbox lock.
+        let mut scopes = HashMap::new();
         for (key, _) in paths {
             let path = originals.remove(&key).unwrap_or_else(|| key.clone());
             let scope = if directories.contains(&key) {
@@ -1016,48 +1051,69 @@ impl WatchBatch {
             } else {
                 self.parent_scope(&path)
             };
-            self.insert_scope(scope);
+            scopes.entry(watch_key(&scope)).or_insert(scope);
+        }
+        for (key, path) in &scopes {
+            if key.ancestors().skip(1).any(|a| scopes.contains_key(a)) {
+                continue;
+            }
+            self.paths.insert(key.clone(), true);
+            self.originals.insert(key.clone(), path.clone());
         }
         self.bound_scopes();
     }
     fn bound_scopes(&mut self) {
-        loop {
-            self.bytes = self
-                .paths
-                .keys()
-                .map(|p| p.as_os_str().as_encoded_bytes().len())
-                .sum::<usize>()
-                * 2
-                + self
-                    .originals
-                    .values()
-                    .map(|p| p.as_os_str().as_encoded_bytes().len())
-                    .sum::<usize>();
-            if self.paths.len() <= MAX_DIRTY_FOLDERS && self.bytes <= MAX_WATCH_BYTES {
-                break;
-            }
-            // Widen only one deepest scope at a time; unrelated drives and
-            // sibling trees remain separate. Never discard a changed path.
-            let parent = self
-                .paths
-                .keys()
-                .filter_map(|p| {
-                    let original = self.originals.get(p).unwrap_or(p);
-                    let parent = self.parent_scope(original);
-                    (watch_key(&parent) != *p).then(|| (p.components().count(), parent))
-                })
-                .max_by_key(|(depth, _)| *depth)
-                .map(|(_, p)| p);
-            if let Some(parent) = parent {
-                self.insert_scope(parent);
-            } else {
-                self.overflow = true;
-                self.paths.clear();
-                self.originals.clear();
-                self.bytes = 0;
-                break;
-            }
+        use std::collections::{BTreeMap, BinaryHeap};
+        let cost = |key: &Path, path: &Path| {
+            key.as_os_str().as_encoded_bytes().len() * 2 + path.as_os_str().as_encoded_bytes().len()
+        };
+        self.bytes = self
+            .originals
+            .iter()
+            .map(|(key, original)| cost(key, original))
+            .sum();
+        if self.paths.len() <= MAX_DIRTY_FOLDERS && self.bytes <= MAX_WATCH_BYTES {
+            return;
         }
+        // Widen one deepest scope at a time. In component order, a folder and
+        // all of its descendants form a contiguous range. Stale heap entries
+        // are skipped once a sibling's parent has already covered them.
+        let mut current: BTreeMap<_, _> = self.originals.drain().collect();
+        let mut deepest: BinaryHeap<_> = current
+            .keys()
+            .map(|p| (p.components().count(), p.clone()))
+            .collect();
+        self.paths.clear();
+        while current.len() > MAX_DIRTY_FOLDERS || self.bytes > MAX_WATCH_BYTES {
+            let Some((_, key)) = deepest.pop() else {
+                self.overflow = true;
+                self.bytes = 0;
+                return;
+            };
+            let Some(original) = current.get(&key) else {
+                continue;
+            };
+            let parent = self.parent_scope(original);
+            let prefix = watch_key(&parent);
+            if prefix == key || !key.starts_with(&prefix) {
+                continue;
+            }
+            let children: Vec<_> = current
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for child in children {
+                if let Some(original) = current.remove(&child) {
+                    self.bytes -= cost(&child, &original);
+                }
+            }
+            self.bytes += cost(&prefix, &parent);
+            deepest.push((prefix.components().count(), prefix.clone()));
+            current.insert(prefix, parent);
+        }
+        self.paths = current.keys().map(|k| (k.clone(), true)).collect();
+        self.originals = current.into_iter().collect();
     }
     fn add(&mut self, event: Event) -> bool {
         if self.overflow {
@@ -1454,6 +1510,9 @@ fn refresh_snapshot(
 }
 
 struct App {
+    panel: panels::Panel,
+    preview_worker: Option<preview::Worker>,
+    calendar_day: Option<chrono::NaiveDate>,
     dpi: u32,
     hwnd: HWND,
     query: HWND,
@@ -1482,6 +1541,7 @@ struct App {
     hotkey_paused: bool,
     font: HFONT,
     text_height: i32,
+    advances: text_metrics::Advances,
     background: HBRUSH,
     input_background: HBRUSH,
     settings: Settings,
@@ -1504,11 +1564,15 @@ struct App {
     recovery_label: &'static str,
     resident_active: bool,
     resident_watch: Option<ResidentWatch>,
+    live_files: Option<crate::live_files::LiveWatch>,
+    live_revision: u64,
+    resident_base: Option<Arc<Index>>,
     downloads: Option<crate::downloads::DownloadFolder>,
     displayed_downloads: Option<Arc<crate::downloads::Listing>>,
     service_read_deferred: bool,
     resident_checkpoint: u128,
     resident_loading: bool,
+    resident_installing: bool,
     resident_request_at: Instant,
     resident_request_barrier: u128,
     resident_delta_stamp: Option<std::time::SystemTime>,
@@ -1531,6 +1595,7 @@ struct App {
     frozen_copies: FrozenCopies,
     display_rows: Viewport,
     paint_surface: Option<row_bitmap::Surface>,
+    paint_columns: Option<([i32; 5], i32)>,
     display_key: Option<(String, SearchOptions)>,
     display_revision: u64,
     recent_viewports: VecDeque<SavedViewport>,
@@ -1551,6 +1616,8 @@ struct App {
     icons: HashMap<String, i32>,
     pending_icons: HashSet<String>,
     icon_list: isize,
+    pending_body_paint: bool,
+    last_layout: (i32, i32),
     initializing: bool,
     opening_cache: Option<Receiver<Option<CachedSnapshot>>>,
     rename_target: Option<String>,
@@ -1564,6 +1631,10 @@ unsafe fn dialog_key_message(window: HWND, msg: &MSG) -> bool {
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
+    run_after_update(settings, None)
+}
+
+pub fn run_after_update(settings: Settings, upgraded: Option<String>) -> Result<(), String> {
     // The initial snapshot is read-only and predates this process. Open it
     // alongside Win32/COM initialization, then publish after the watcher is ready.
     let (cache_ready, opening_cache) = mpsc::channel();
@@ -1604,7 +1675,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
         InitCommonControlsEx(&common);
         let instance = GetModuleHandleW(null());
         let background = CreateSolidBrush(BG);
-        let classes: [(&str, WNDPROC); 2] = [
+        let classes: [(&str, WNDPROC); 3] = [
+            (panels::CLASS_NAME, Some(panels::proc)),
             (CLASS, Some(main_proc)),
             (SETTINGS_CLASS, Some(settings_proc)),
         ];
@@ -1630,6 +1702,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
             .window_pos
             .unwrap_or([CW_USEDEFAULT as f32, CW_USEDEFAULT as f32]);
         let mut app = Box::new(App {
+            panel: Default::default(),
+            preview_worker: None,
+            calendar_day: None,
             dpi: 96,
             hwnd: null_mut(),
             query: null_mut(),
@@ -1658,6 +1733,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             hotkey_paused: false,
             font: null_mut(),
             text_height: 0,
+            advances: text_metrics::Advances::default(),
             background,
             input_background: CreateSolidBrush(INPUT_BG),
             settings,
@@ -1685,11 +1761,15 @@ pub fn run(settings: Settings) -> Result<(), String> {
             recovery_label: "변경분 반영 중",
             resident_active: false,
             resident_watch: None,
+            live_files: None,
+            live_revision: 0,
+            resident_base: None,
             downloads: None,
             displayed_downloads: None,
             service_read_deferred: false,
             resident_checkpoint: 0,
             resident_loading: false,
+            resident_installing: false,
             resident_request_at: Instant::now() - Duration::from_secs(20),
             resident_request_barrier: 0,
             resident_delta_stamp: None,
@@ -1712,6 +1792,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
             frozen_copies: FrozenCopies::default(),
             display_rows: [const { None }; 128],
             paint_surface: None,
+            paint_columns: None,
             display_key: None,
             display_revision: 0,
             recent_viewports: VecDeque::new(),
@@ -1732,6 +1813,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
             icons: HashMap::new(),
             pending_icons: HashSet::new(),
             icon_list: 0,
+            pending_body_paint: false,
+            last_layout: (0, 0),
             initializing: true,
             opening_cache: Some(opening_cache),
             rename_target: None,
@@ -1768,6 +1851,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
         app.events.hwnd = hwnd as isize;
         let _ = window_ready.send(app.events.clone());
         app.initialize();
+        if upgraded.is_some() && crate::resident::needs_upgrade() {
+            app.upgrade_resident(upgraded);
+        }
         ShowWindow(
             hwnd,
             if app.settings.maximized {
@@ -1779,7 +1865,11 @@ pub fn run(settings: Settings) -> Result<(), String> {
         SetFocus(app.query);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if dialog_key_message(app.settings_window, &msg) {
+            if dialog_key_message(app.panel.hwnd, &msg) {
+                if app.panel_keyboard(&msg) || IsDialogMessageW(app.panel.hwnd, &msg) != 0 {
+                    continue;
+                }
+            } else if dialog_key_message(app.settings_window, &msg) {
                 if GetFocus() == app.hotkey_edit {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1804,6 +1894,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         app.events.stopped.store(true, Ordering::Release);
         app.cancel.store(true, Ordering::Relaxed);
         app.watcher = None;
+        app.live_files = None;
         app.downloads = None;
         app.resident_watch = None;
         let _ = app.settings.save();
@@ -1857,14 +1948,28 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     match message {
         WM_CREATE => {
             app.dpi = GetDpiForWindow(hwnd).max(96);
+            let tray = Shell::begin_native(hwnd as isize, SHELL_EVENT, &app.settings.hotkey);
             app.create_controls();
+            match tray() {
+                Ok(shell) => {
+                    if let Some(error) = &shell.hotkey_error {
+                        app.notice = error.clone();
+                    }
+                    app.shell = Some(shell);
+                }
+                Err(error) => app.notice = error,
+            }
             0
         }
         WM_SIZE => {
             if w == SIZE_MINIMIZED as usize {
                 return 0;
             }
-            app.layout();
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            if app.last_layout != (client.right, client.bottom) {
+                app.layout();
+            }
             if !app.initializing {
                 app.defer_save();
             }
@@ -1909,6 +2014,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         WM_TIMECHANGE | WM_SETTINGCHANGE | WM_FONTCHANGE | WM_DISPLAYCHANGE => {
             app.display_rows.fill(None);
             app.recent_viewports.clear();
+            app.display_key = None;
+            if (message == WM_TIMECHANGE || message == WM_SETTINGCHANGE)
+                && app.calendar_day.is_some()
+            {
+                app.submit_search();
+            }
             DefWindowProcW(hwnd, message, w, l)
         }
         WM_CLOSE => {
@@ -1966,6 +2077,27 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         WM_TIMER => {
             KillTimer(hwnd, w);
             match w {
+                IDLE_TIMER if IsWindowVisible(hwnd) == 0 => {
+                    if app.searching || app.list_frozen || app.drag_active {
+                        SetTimer(hwnd, IDLE_TIMER, 5000, None);
+                    } else {
+                        app.display_rows.fill(None);
+                        app.recent_viewports.clear();
+                        app.paint_surface = None;
+                        app.preview_worker = None;
+                        app.display_key = None;
+                        let _ = app.search_tx.send(None);
+                    }
+                }
+                CALENDAR_TIMER if app.calendar_day.is_some() => {
+                    if app.calendar_day != Some(Local::now().date_naive()) {
+                        app.display_key = None;
+                        app.recent_viewports.clear();
+                        app.submit_search();
+                    } else {
+                        SetTimer(hwnd, CALENDAR_TIMER, 30000, None);
+                    }
+                }
                 SAVE_TIMER => {
                     app.remember_geometry();
                     let _ = app.settings.save();
@@ -2027,8 +2159,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             app.update_status();
             0
         }
-        DOWNLOADS_CHANGED => {
-            if IsWindowVisible(hwnd) != 0 && !app.settings.query.is_empty() {
+        LOCAL_FILES_CHANGED => {
+            if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                 SetTimer(hwnd, RESIDENT_TIMER, 1, None);
             }
             0
@@ -2081,40 +2213,60 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
 
 impl App {
     unsafe fn control(&self, class: &str, text: &str, style: u32, id: usize, parent: HWND) -> HWND {
+        self.control_at(
+            class,
+            text,
+            style,
+            id,
+            parent,
+            window_layout::Placement::default(),
+        )
+    }
+    unsafe fn control_at(
+        &self,
+        class: &str,
+        text: &str,
+        style: u32,
+        id: usize,
+        parent: HWND,
+        p: window_layout::Placement,
+    ) -> HWND {
         let hwnd = CreateWindowExW(
             0,
             wide(class).as_ptr(),
             wide(text).as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            0,
-            0,
-            0,
-            0,
+            WS_CHILD | style | if p.hidden { 0 } else { WS_VISIBLE },
+            p.x,
+            p.y,
+            p.width,
+            p.height,
             parent,
             id as _,
             GetModuleHandleW(null()),
             null(),
         );
         if !self.font.is_null() {
-            SendMessageW(hwnd, WM_SETFONT, self.font as usize, 1);
+            // The parent is still hidden. Paint once when it is shown.
+            SendMessageW(hwnd, WM_SETFONT, self.font as usize, 0);
         }
         hwnd
     }
     unsafe fn create_controls(&mut self) {
         self.install_font();
-        self.query_frame = self.control(
+        let layout = window_layout::Layout::new(self);
+        self.query_frame = layout.control(
+            self,
             "Static",
             "",
             SS_OWNERDRAW | SS_NOTIFY | WS_CLIPSIBLINGS,
             QUERY_FRAME,
-            self.hwnd,
         );
-        self.query = self.control(
+        self.query = layout.control(
+            self,
             "Edit",
             &self.settings.query,
             WS_TABSTOP | ES_AUTOHSCROLL as u32,
             QUERY,
-            self.hwnd,
         );
         // A focused native cue banner clears the single-line edit's undo
         // record when its last character is removed.
@@ -2125,16 +2277,13 @@ impl App {
             wide("파일 또는 폴더 검색").as_ptr() as isize,
         );
         SetWindowSubclass(self.query, Some(query_subclass), QUERY, 0);
-        self.clear_query = self.control(
+        self.clear_query = layout.control(
+            self,
             "Button",
             "검색어 지우기",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             CLEAR_QUERY,
-            self.hwnd,
         );
-        if self.settings.query.is_empty() {
-            ShowWindow(self.clear_query, SW_HIDE);
-        }
         SetWindowPos(
             self.query_frame,
             HWND_BOTTOM,
@@ -2144,26 +2293,26 @@ impl App {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        self.regex = self.control(
+        self.regex = layout.control(
+            self,
             "Button",
             "정규식",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             REGEX,
-            self.hwnd,
         );
-        self.path = self.control(
+        self.path = layout.control(
+            self,
             "Button",
             "전체 경로",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             PATH,
-            self.hwnd,
         );
-        self.case = self.control(
+        self.case = layout.control(
+            self,
             "Button",
             "대소문자",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             CASE,
-            self.hwnd,
         );
         for button in [self.regex, self.path, self.case] {
             SetWindowTheme(button, wide("DarkMode_Explorer").as_ptr(), null());
@@ -2181,7 +2330,8 @@ impl App {
             self.settings.case_sensitive as usize,
             0,
         );
-        self.kind = self.control(
+        self.kind = layout.control(
+            self,
             "ComboBox",
             "",
             WS_TABSTOP
@@ -2190,7 +2340,6 @@ impl App {
                 | CBS_HASSTRINGS as u32
                 | WS_VSCROLL,
             KIND,
-            self.hwnd,
         );
         SetWindowTheme(self.kind, wide("DarkMode_Explorer").as_ptr(), null());
         SetWindowSubclass(
@@ -2212,36 +2361,37 @@ impl App {
             },
             0,
         );
-        self.control(
+        layout.control(
+            self,
             "Button",
             "새로고침",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             REFRESH,
-            self.hwnd,
         );
-        self.control(
+        layout.control(
+            self,
             "Button",
             "전체 재색인",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             FAST,
-            self.hwnd,
         );
-        self.control(
+        layout.control(
+            self,
             "Button",
             "인덱스 메뉴",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             INDEX_MENU,
-            self.hwnd,
         );
-        self.control(
+        layout.control(
+            self,
             "Button",
             "설정",
             WS_TABSTOP | BS_OWNERDRAW as u32,
             SETTINGS,
-            self.hwnd,
         );
-        self.status = self.control("Static", "인덱스 준비 중", SS_OWNERDRAW, STATUS, self.hwnd);
-        self.list = self.control(
+        self.status = layout.control(self, "Static", "인덱스 준비 중", SS_OWNERDRAW, STATUS);
+        self.list = layout.control(
+            self,
             "SysListView32",
             "",
             WS_TABSTOP
@@ -2252,7 +2402,6 @@ impl App {
                 | LVS_EDITLABELS
                 | LVS_SHAREIMAGELISTS,
             RESULTS,
-            self.hwnd,
         );
         SendMessageW(
             self.list,
@@ -2273,12 +2422,13 @@ impl App {
             self as *mut Self as usize,
         );
         self.accessibility = Some(crate::accessibility::Accessibility::new(self.list as usize));
+        let widths = self.column_widths(layout.list_width);
         for (i, title) in COLUMNS.iter().enumerate() {
             let mut text = wide(title);
             let column = LVCOLUMNW {
                 mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
                 fmt: if i == 2 { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-                cx: self.settings.column_widths[i],
+                cx: widths[i],
                 pszText: text.as_mut_ptr(),
                 ..zeroed()
             };
@@ -2289,22 +2439,21 @@ impl App {
                 &column as *const _ as isize,
             );
         }
+        Self::dark_title(self.hwnd);
+        self.sort_indicator();
+        layout.apply(self, true);
+    }
+    unsafe fn dark_title(hwnd: HWND) {
         let dark: i32 = 1;
         DwmSetWindowAttribute(
-            self.hwnd,
+            hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             &dark as *const _ as _,
-            size_of::<i32>() as u32,
+            4,
         );
-        self.sort_indicator();
-        self.layout();
     }
-    unsafe fn install_font(&mut self) {
-        self.display_rows.fill(None);
-        self.recent_viewports.clear();
-        let dpi = self.dpi;
-        let height = -(self.settings.font_size * dpi as f32 / 72.0).round() as i32;
-        let font = CreateFontW(
+    unsafe fn create_font(height: i32) -> HFONT {
+        CreateFontW(
             height,
             0,
             0,
@@ -2319,13 +2468,21 @@ impl App {
             CLEARTYPE_QUALITY as u32,
             DEFAULT_PITCH as u32,
             wide("맑은 고딕").as_ptr(),
-        );
+        )
+    }
+    unsafe fn install_font(&mut self) {
+        self.display_rows.fill(None);
+        self.recent_viewports.clear();
+        let dpi = self.dpi;
+        let height = -(self.settings.font_size * dpi as f32 / 72.0).round() as i32;
+        let font = Self::create_font(height);
         let old = self.font;
         self.font = font;
         let dc = GetDC(self.hwnd);
         let previous = SelectObject(dc, font);
         let mut metrics = TEXTMETRICW::default();
         GetTextMetricsW(dc, &mut metrics);
+        self.advances = text_metrics::Advances::from_dc(dc);
         SelectObject(dc, previous);
         ReleaseDC(self.hwnd, dc);
         self.text_height = metrics.tmHeight.max(-height);
@@ -2347,6 +2504,10 @@ impl App {
             if !child.is_null() {
                 SendMessageW(child, WM_SETFONT, font as usize, 1);
             }
+        }
+        if !self.panel.hwnd.is_null() {
+            self.panel
+                .set_font(self.settings.font_size, GetDpiForWindow(self.panel.hwnd));
         }
         if !old.is_null() {
             DeleteObject(old);
@@ -2393,129 +2554,10 @@ impl App {
         AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, dpi);
         rect.right - rect.left
     }
-    unsafe fn layout(&self) {
-        if self.list.is_null() {
-            return;
+    unsafe fn layout(&mut self) {
+        if !self.list.is_null() {
+            window_layout::Layout::new(self).apply(self, false);
         }
-        let mut r: RECT = zeroed();
-        GetClientRect(self.hwnd, &mut r);
-        let dpi = self.dpi as f32 / 96.0;
-        let s = |x: i32| (x as f32 * dpi).round() as i32;
-        let pad = s(8);
-        let gap = s(6);
-        let width = r.right;
-        let (widths, text_height) = self.toolbar_metrics();
-        let full_tools = widths[..7].iter().sum::<i32>() + gap * 7;
-        let compact = width < full_tools + pad * 2 + s(300);
-        let tools = if compact {
-            widths[..4].iter().sum::<i32>() + widths[6] + widths[7] + gap * 6
-        } else {
-            full_tools
-        };
-        let minimum_client = tools + pad * 2 + s(196);
-        if width < minimum_client {
-            // A larger saved font still needs one row with readable labels and
-            // room to type. Grow only a window too narrow for its actual font.
-            let mut outer: RECT = zeroed();
-            GetWindowRect(self.hwnd, &mut outer);
-            if SetWindowPos(
-                self.hwnd,
-                null_mut(),
-                0,
-                0,
-                outer.right - outer.left + minimum_client - width,
-                outer.bottom - outer.top,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            ) != 0
-            {
-                return;
-            }
-        }
-        let query_height = (text_height + s(2)).max(s(14));
-        let frame_height = s(32).max(query_height + s(10));
-        let query_width = width - pad * 2 - tools;
-        MoveWindow(self.query_frame, pad, pad, query_width, frame_height, 1);
-        MoveWindow(
-            self.query,
-            pad + s(26),
-            pad + (frame_height - query_height) / 2,
-            (query_width - s(50)).max(1),
-            query_height,
-            1,
-        );
-        MoveWindow(
-            self.clear_query,
-            pad + query_width - s(24),
-            pad + s(3),
-            s(22),
-            frame_height - s(6),
-            1,
-        );
-        let mut x = pad + query_width + gap;
-        let controls = [
-            self.regex,
-            self.path,
-            self.case,
-            self.kind,
-            GetDlgItem(self.hwnd, REFRESH as i32),
-            GetDlgItem(self.hwnd, FAST as i32),
-            GetDlgItem(self.hwnd, SETTINGS as i32),
-            GetDlgItem(self.hwnd, INDEX_MENU as i32),
-        ];
-        for i in [0, 1, 2, 3, 4, 5, 7, 6] {
-            let (control, control_width) = (controls[i], widths[i]);
-            let shown = match i {
-                4 | 5 => !compact,
-                7 => compact,
-                _ => true,
-            };
-            if matches!(i, 4 | 5 | 7) {
-                ShowWindow(control, if shown { SW_SHOWNA } else { SW_HIDE });
-            }
-            if !shown {
-                continue;
-            }
-            MoveWindow(
-                control,
-                x,
-                pad,
-                control_width,
-                if i == 3 { s(240) } else { frame_height },
-                1,
-            );
-            if i == 3 {
-                let mut combo: RECT = zeroed();
-                GetWindowRect(control, &mut combo);
-                MoveWindow(
-                    control,
-                    x,
-                    pad + (frame_height - (combo.bottom - combo.top)) / 2,
-                    control_width,
-                    s(240),
-                    1,
-                );
-            }
-            x += control_width + gap;
-        }
-        let list_top = pad + frame_height + s(8);
-        let status_height = s(32).max(text_height + s(10));
-        MoveWindow(
-            self.list,
-            pad,
-            list_top,
-            width - pad * 2,
-            (r.bottom - list_top - status_height).max(20),
-            1,
-        );
-        self.fit_columns(width - pad * 2);
-        MoveWindow(
-            self.status,
-            pad,
-            r.bottom - status_height,
-            width - pad * 2,
-            status_height,
-            1,
-        );
     }
     unsafe fn initialize(&mut self) {
         let (icon_tx, icon_rx) = mpsc::sync_channel::<String>(64);
@@ -2641,15 +2683,7 @@ impl App {
         // the index while it does so; queued results are delivered once the
         // window starts its message loop.
         self.start_scan(true, false);
-        match Shell::new_native(self.hwnd as isize, SHELL_EVENT, &self.settings.hotkey) {
-            Ok(shell) => {
-                if let Some(error) = &shell.hotkey_error {
-                    self.notice = error.clone();
-                }
-                self.shell = Some(shell);
-            }
-            Err(error) => self.notice = error,
-        }
+
         self.initializing = false;
         if self.settings.check_updates_on_startup {
             SetTimer(self.hwnd, RELEASE_TIMER, 5000, None);
@@ -2783,7 +2817,7 @@ impl App {
     unsafe fn configure_watcher(&mut self) {
         if self.resident_active || crate::resident::configured() {
             self.resident_active = true;
-            self.watch_downloads();
+            self.watch_resident_files();
             self.watcher.take();
             self.pending.reset();
             return;
@@ -2869,6 +2903,12 @@ impl App {
     }
     unsafe fn enqueue_search(&mut self) {
         self.settings.query = control_text(self.query);
+        if crate::engine::query::calendar(&self.settings.query) {
+            self.calendar_day = Some(Local::now().date_naive());
+            SetTimer(self.hwnd, CALENDAR_TIMER, 30000, None);
+        } else {
+            self.calendar_day = None;
+        }
         self.settings.match_path = SendMessageW(self.path, BM_GETCHECK, 0, 0) != 0;
         self.settings.case_sensitive = SendMessageW(self.case, BM_GETCHECK, 0, 0) != 0;
         self.settings.mode = input_mode(
@@ -2888,6 +2928,23 @@ impl App {
         self.searching = true;
         self.notice.clear();
         let options = self.search_options();
+        // Only reuse rows from this published generation. Calendar filters,
+        // view restoration and index replacement always run on the worker.
+        if self.saved_view.is_none()
+            && self.staged_engine.is_none()
+            && self.display_revision == self.revision
+            && self.rows_current()
+            && let Some(rows) = self
+                .recent_viewports
+                .iter()
+                .rev()
+                .find(|v| v.query == self.settings.query && v.options == options)
+                .and_then(|v| v.order.as_ref()?.get())
+        {
+            self.present_results(self.sequence, Ok((rows, 0.0)), None);
+            self.update_status();
+            return;
+        }
         let _ = self.search_tx.send(Some(SearchRequest {
             token: self.latest_search.load(Ordering::Relaxed),
             sequence: self.sequence,
@@ -3079,6 +3136,9 @@ impl App {
         self.notice = notice;
     }
     unsafe fn schedule_startup_sync(&mut self) {
+        if !self.startup_sync_pending {
+            return;
+        }
         if self.resident_active || crate::resident::configured() {
             self.startup_sync_pending = false;
             return;
@@ -3135,13 +3195,28 @@ impl App {
             };
             handled += 1;
             match event {
+                AppEvent::Preview(token, item) => self.preview_ready(token, item),
                 AppEvent::ResidentWaiting { generation } if generation == self.generation => {
                     self.indexing = false;
                     self.index_message = "백그라운드 초기 인덱스 준비 중".into();
                     EnableWindow(GetDlgItem(self.hwnd, REFRESH as i32), 1);
                     EnableWindow(GetDlgItem(self.hwnd, FAST as i32), 1);
                 }
+                AppEvent::ResidentUpgraded(result) => {
+                    self.resident_installing = false;
+                    self.notice = match result {
+                        Ok(()) => {
+                            format!("앱과 백그라운드 인덱서 v{} 업데이트 완료", updater::VERSION)
+                        }
+                        Err(err) => err,
+                    };
+                    self.refresh_indexer_button();
+                    self.poll_resident();
+                    self.update_status();
+                }
                 AppEvent::ResidentInstalled(result) => {
+                    self.resident_installing = false;
+                    self.refresh_indexer_button();
                     self.notice = match result {
                         Ok(()) => {
                             "백그라운드 인덱서 등록 완료 · 초기 준비 후 자동 연결합니다.".into()
@@ -3167,11 +3242,13 @@ impl App {
                         && !self.updating
                     {
                         match result {
-                            Ok(engine) => {
+                            Ok(view) => {
                                 self.resident_checkpoint = checkpoint;
                                 self.resident_delta_stamp = delta_stamp;
                                 self.displayed_downloads = downloads;
-                                self.accept_ready(engine, false);
+                                self.live_revision = view.live_revision;
+                                self.resident_base = Some(view.service);
+                                self.accept_ready(view.engine, false);
                                 self.index_message = "백그라운드 동기화 · 최신 목록 반영".into();
                             }
                             Err(error) => self.notice = format!("백그라운드 목록 읽기: {error}"),
@@ -3201,64 +3278,7 @@ impl App {
                     result,
                     restore,
                 } if sequence == self.sequence && revision == self.revision => {
-                    self.searching = false;
-                    self.rows_sequence = result.is_ok().then_some(sequence);
-                    self.update_highlight();
-                    let simple = restore.is_none()
-                        && !self.list_frozen
-                        && SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) == 0
-                        && SendMessageW(
-                            self.list,
-                            LVM_GETNEXTITEM,
-                            usize::MAX,
-                            LVNI_FOCUSED as isize,
-                        ) < 0
-                        && SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0) == 0;
-                    if !simple {
-                        SendMessageW(self.list, WM_SETREDRAW, 0, 0);
-                    }
-                    let old_count = self.rows.len();
-                    match result {
-                        Ok((rows, elapsed)) => {
-                            self.rows = rows;
-                            self.elapsed = elapsed;
-                        }
-                        Err(error) => {
-                            self.rows = RowOrder::default();
-                            self.notice = error;
-                        }
-                    }
-                    self.accessibility_epoch += 1;
-                    self.rows_revision = self.revision;
-                    self.display_total = self
-                        .engine
-                        .as_ref()
-                        .map_or(self.display_total, |engine| engine.index().len());
-                    if !simple || old_count != self.rows.len() {
-                        SendMessageW(
-                            self.list,
-                            LVM_SETITEMCOUNT,
-                            self.rows.len(),
-                            (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
-                        );
-                    }
-                    if simple {
-                        SetTimer(self.hwnd, ACCESSIBILITY_TIMER, 50, None);
-                        // A search does not change header cells. Repainting
-                        // them for every keystroke is expensive at high DPI.
-                        let mut body = RECT::default();
-                        GetClientRect(self.list, &mut body);
-                        body.top = self.header_height();
-                        RedrawWindow(
-                            self.list,
-                            &body,
-                            null_mut(),
-                            RDW_INVALIDATE | RDW_NOCHILDREN,
-                        );
-                    } else {
-                        self.finish_list_refresh(restore);
-                    }
-                    self.schedule_startup_sync();
+                    self.present_results(sequence, result, restore);
                 }
                 AppEvent::Updated {
                     generation,
@@ -3614,6 +3634,84 @@ impl App {
         self.frozen_copies = copies;
         self.list_frozen = true;
     }
+    unsafe fn present_results(
+        &mut self,
+        sequence: u64,
+        result: Result<(RowOrder, f64), String>,
+        restore: Option<ViewPosition>,
+    ) {
+        self.searching = false;
+        self.update_highlight();
+        self.rows_sequence = result.is_ok().then_some(sequence);
+        let simple = restore.is_none()
+            && !self.list_frozen
+            && SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) == 0
+            && SendMessageW(
+                self.list,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_FOCUSED as isize,
+            ) < 0
+            && SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0) == 0;
+        if !simple {
+            SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+        }
+        let old_count = self.rows.len();
+        match result {
+            Ok((rows, elapsed)) => {
+                self.rows = rows;
+                self.elapsed = elapsed;
+            }
+            Err(error) => {
+                self.rows = RowOrder::default();
+                self.notice = error;
+            }
+        }
+        self.accessibility_epoch += 1;
+        self.rows_revision = self.revision;
+        self.display_total = self
+            .engine
+            .as_ref()
+            .map_or(self.display_total, |engine| engine.index().len());
+        if !simple || old_count != self.rows.len() {
+            SendMessageW(
+                self.list,
+                LVM_SETITEMCOUNT,
+                self.rows.len(),
+                (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
+            );
+        }
+        self.pending_body_paint = simple && !self.rows.is_empty() && row_bitmap::MAX_LINES > 0;
+        if simple {
+            SetTimer(self.hwnd, ACCESSIBILITY_TIMER, 50, None);
+            // A search does not change header cells. Repainting
+            // them for every keystroke is expensive at high DPI.
+            let mut body = RECT::default();
+            GetClientRect(self.list, &mut body);
+            body.top = self.header_height();
+            RedrawWindow(
+                self.list,
+                &body,
+                null_mut(),
+                RDW_INVALIDATE | RDW_NOCHILDREN,
+            );
+            // Only flush a simple first page when input is caught up. Leave
+            // queued edits, drag, rename and hidden windows to the normal
+            // coalesced paint pass. The native list retains input ownership.
+            if self.pending_body_paint
+                && !self.drag_active
+                && self.rename_target.is_none()
+                && IsWindowVisible(self.list) != 0
+                && IsIconic(self.hwnd) == 0
+                && GetInputState() == 0
+            {
+                UpdateWindow(self.list);
+            }
+        } else {
+            self.finish_list_refresh(restore);
+        }
+        self.schedule_startup_sync();
+    }
     fn update_highlight(&mut self) {
         let key = (self.settings.query.clone(), self.search_options());
         if self.display_revision != self.revision || self.list_frozen {
@@ -3641,6 +3739,10 @@ impl App {
                     .map(|r| r.allocated_bytes())
                     .sum::<usize>();
             self.recent_viewports.push_back(SavedViewport {
+                order: (self.rows_sequence.is_some()
+                    && self.rows_current()
+                    && !crate::engine::query::calendar(&query))
+                .then(|| self.rows.weak()),
                 query,
                 options,
                 cells,
@@ -3865,17 +3967,19 @@ impl App {
             })
             .expect("update worker");
     }
-    fn watch_downloads(&mut self) {
+    fn watch_resident_files(&mut self) {
         if self.resident_watch.is_none() {
             self.resident_watch = ResidentWatch::start(self.events.clone());
         }
         let hwnd = self.hwnd as isize;
         self.displayed_downloads = None;
         self.service_read_deferred = false;
-        self.downloads =
-            crate::downloads::DownloadFolder::for_settings(&self.settings, move || unsafe {
-                PostMessageW(hwnd as HWND, DOWNLOADS_CHANGED, 0, 0);
-            });
+        self.live_revision = 0;
+        let changed = move || unsafe {
+            PostMessageW(hwnd as HWND, LOCAL_FILES_CHANGED, 0, 0);
+        };
+        self.live_files = crate::live_files::LiveWatch::start(&self.settings, changed);
+        self.downloads = crate::downloads::DownloadFolder::for_settings(&self.settings, changed);
     }
     unsafe fn schedule_resident_poll(&self) {
         let visible = IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
@@ -3910,7 +4014,7 @@ impl App {
         }
         if !self.resident_active {
             self.resident_active = true;
-            self.watch_downloads();
+            self.watch_resident_files();
             self.watcher.take();
             self.pending.reset();
             self.startup_sync_pending = false;
@@ -3940,14 +4044,16 @@ impl App {
             return;
         }
         let downloads = self.downloads.as_ref().and_then(|d| d.latest());
-        let folder_changed = downloads.as_ref().is_some_and(|new| {
-            self.displayed_downloads
-                .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, new))
-        });
-        let reload_base = downloads.is_none() && self.displayed_downloads.is_some();
-        let service_changed = reload_base
-            || manifest.content_checkpoint() != self.resident_checkpoint
+        let recent = self.live_files.as_ref().map(|w| w.recent.clone());
+        let folder_changed = recent
+            .as_ref()
+            .is_some_and(|r| r.revision() != self.live_revision)
+            || match (&downloads, &self.displayed_downloads) {
+                (Some(new), Some(old)) => !Arc::ptr_eq(old, new),
+                (None, None) => false,
+                _ => true,
+            };
+        let service_changed = manifest.content_checkpoint() != self.resident_checkpoint
             || stamp != self.resident_delta_stamp;
         if !folder_changed && !service_changed {
             return;
@@ -3955,25 +4061,24 @@ impl App {
         self.resident_loading = true;
         let generation = self.generation;
         let events = self.events.clone();
-        // A completed download can be applied to the displayed index first.
+        // A local save can be applied before loading a new checkpoint.
         // Give an outstanding service update the next turn during sustained writes.
         let folder_first = folder_changed
             && !self.service_read_deferred
             && self.resident_checkpoint != 0
-            && self.engine.is_some();
+            && self.resident_base.is_some();
         self.service_read_deferred = service_changed && folder_first;
         let checkpoint = if folder_first {
             self.resident_checkpoint
         } else {
             manifest.content_checkpoint()
         };
-        let previous = (!reload_base && checkpoint == self.resident_checkpoint)
-            .then(|| self.engine.clone())
+        let previous = (checkpoint == self.resident_checkpoint)
+            .then(|| self.resident_base.clone())
             .flatten();
         let displayed_stamp = self.resident_delta_stamp;
         let request_barrier = self.resident_request_barrier;
-        let visible_delta =
-            previous.is_some() && IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
+        let visible_delta = IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
         std::thread::Builder::new()
             .name("resident-snapshot".into())
             .spawn(move || {
@@ -3984,29 +4089,33 @@ impl App {
                 } else {
                     background_priority();
                 }
-                let loaded = if let Some(engine) = previous
+                let loaded = if let Some(base) = previous
                     .as_ref()
                     .filter(|_| folder_first || !service_changed)
                 {
-                    Ok(crate::resident::LoadedView {
-                        index: engine.index().as_ref().clone(),
-                        delta_stamp: displayed_stamp,
-                        request_id: request_barrier,
-                    })
+                    Ok((base.clone(), displayed_stamp, request_barrier))
                 } else {
-                    crate::resident::load_view(
-                        &directory,
-                        &manifest,
-                        previous.as_ref().map(|e| e.index().as_ref()),
-                    )
+                    crate::resident::load_view(&directory, &manifest, previous.as_deref())
+                        .map(|v| (Arc::new(v.index), v.delta_stamp, v.request_id))
                 };
-                let request_id = loaded.as_ref().map_or(0, |v| v.request_id);
-                let delta_stamp = loaded.as_ref().ok().and_then(|v| v.delta_stamp);
-                let result = loaded.map(|mut view| {
+                let request_id = loaded.as_ref().map_or(0, |v| v.2);
+                let delta_stamp = loaded.as_ref().ok().and_then(|v| v.1);
+                let result = loaded.and_then(|(service, _, _)| {
+                    // Never feed speculative folder changes back to the service
+                    // reader. Its cumulative delta must start from clean rows.
+                    let mut index = service.as_ref().clone();
+                    let live_revision = match recent {
+                        Some(recent) => recent.apply(&mut index, checkpoint, delta_stamp)?,
+                        None => 0,
+                    };
                     if let Some(files) = &downloads {
-                        files.apply(&mut view.index);
+                        files.apply(&mut index);
                     }
-                    Arc::new(SearchEngine::new(Arc::new(view.index)))
+                    Ok(ResidentView {
+                        service,
+                        live_revision,
+                        engine: Arc::new(SearchEngine::new(Arc::new(index))),
+                    })
                 });
                 events.send(AppEvent::ResidentLoaded {
                     generation,
@@ -4019,7 +4128,48 @@ impl App {
             })
             .expect("resident reader");
     }
+    unsafe fn refresh_indexer_button(&self) {
+        if self.settings_window.is_null() {
+            return;
+        }
+        let button = GetDlgItem(self.settings_window, INSTALL_INDEXER as i32);
+        let text = if self.resident_installing {
+            "인덱서 처리 중…"
+        } else if crate::resident::needs_upgrade() {
+            "인덱서 업데이트"
+        } else if crate::resident::configured() {
+            "인덱서 재등록"
+        } else {
+            "백그라운드 인덱서 등록"
+        };
+        SetWindowTextW(button, wide(text).as_ptr());
+        EnableWindow(button, (!self.resident_installing) as i32);
+    }
+    unsafe fn upgrade_resident(&mut self, digest: Option<String>) {
+        if self.resident_installing {
+            return;
+        }
+        self.resident_installing = true;
+        self.refresh_indexer_button();
+        self.notice = "백그라운드 인덱서 업데이트 · 관리자 권한 확인".into();
+        self.update_status();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.send(AppEvent::ResidentUpgraded(crate::resident::sync_installed(
+                digest.as_deref(),
+            )))
+        });
+    }
     unsafe fn install_resident(&mut self) {
+        if self.resident_installing {
+            return;
+        }
+        if crate::resident::needs_upgrade() {
+            self.upgrade_resident(None);
+            return;
+        }
+        self.resident_installing = true;
+        self.refresh_indexer_button();
         let _ = self.settings.save();
         let events = self.events.clone();
         self.notice = "백그라운드 인덱서 등록 · 관리자 권한 확인".into();
@@ -4134,19 +4284,24 @@ impl App {
             return None;
         }
         let slot = item % self.display_rows.len();
-        if let Some(row) = &self.display_rows[slot] {
-            if row.item == item
-                && (!self.list_frozen || row.epoch == self.accessibility_epoch)
-                && row.frozen == self.list_frozen
-            {
-                return Some(Rc::clone(row));
-            }
+        let source_row = if self.list_frozen {
+            None
+        } else {
+            Some(*self.rows.get(item)?)
+        };
+        if let Some(row) = &self.display_rows[slot]
+            && row.item == item
+            && row.source_row == source_row
+            && (!self.list_frozen || row.epoch == self.accessibility_epoch)
+            && row.frozen == self.list_frozen
+        {
+            return Some(Rc::clone(row));
         }
         let (text, icon) = if self.list_frozen {
             let row = self.frozen_copies.paths.get(&item)?;
             (row.text.clone(), RowIcon::Frozen(row.icon))
         } else {
-            let row = *self.rows.get(item)? as usize;
+            let row = source_row? as usize;
             let index = self.engine.as_ref()?.index();
             if row >= index.len() {
                 return None;
@@ -4159,13 +4314,37 @@ impl App {
         let matches = self
             .highlighter
             .row_spans(&text[0], &text[1], self.highlight_path);
+        let text = text.map(|value| value.encode_utf16().collect::<Vec<_>>());
+        // Shared folders, dates and unchanged spans need no new GDI measurements.
+        // Clone only the layout, never hold references to an older viewport.
+        let previous = self
+            .recent_viewports
+            .back()
+            .and_then(|p| p.cells[slot].as_deref());
+        let neighbor = item
+            .checked_sub(1)
+            .and_then(|i| self.display_rows[i % self.display_rows.len()].as_deref());
+        let labels = std::array::from_fn(|i| {
+            let layout = [previous, neighbor]
+                .into_iter()
+                .flatten()
+                .find_map(|other| {
+                    if other.text[i] == text[i] && matches.get(i) == other.matches.get(i) {
+                        other.labels[i].borrow().clone()
+                    } else {
+                        None
+                    }
+                });
+            RefCell::new(layout)
+        });
         let row = Rc::new(DisplayRow {
             item,
+            source_row,
             epoch: self.accessibility_epoch,
             frozen: self.list_frozen,
-            text: text.map(|value| value.encode_utf16().collect()),
+            text,
             matches,
-            labels: Default::default(),
+            labels,
             image: RefCell::default(),
             icon,
         });
@@ -4291,6 +4470,9 @@ impl App {
             NM_CUSTOMDRAW => {
                 let draw = &*(l as *const NMLVCUSTOMDRAW);
                 match draw.nmcd.dwDrawStage {
+                    CDDS_PREPAINT if self.paint_first_page(draw.nmcd.hdc) => {
+                        CDRF_SKIPDEFAULT as isize
+                    }
                     CDDS_PREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
                     CDDS_POSTPAINT => {
                         self.draw_list_tail(draw.nmcd.hdc);
@@ -4303,8 +4485,89 @@ impl App {
         }
     }
 
-    // One owner-draw notification per visible row. The native virtual list still
-    // owns scrolling, selection, keyboard navigation, editing and accessibility.
+    // Batch the first page while scrolling, selection and editing stay native.
+    unsafe fn paint_first_page(&mut self, dc: HDC) -> bool {
+        // The control continues to own header, scrollbars, selection and UIA.
+        let Some((widths, width)) = self.paint_columns else {
+            return false;
+        };
+        if self.rows.is_empty()
+            || !self.rows_current()
+            || self.drag_active
+            || self.rename_target.is_some()
+            || self.display_revision != self.revision
+            || SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0) != 0
+            || SendMessageW(self.list, LVM_GETSELECTEDCOUNT, 0, 0) != 0
+            || SendMessageW(
+                self.list,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_FOCUSED as isize,
+            ) >= 0
+        {
+            return false;
+        }
+        let mut first = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..Default::default()
+        };
+        if SendMessageW(self.list, LVM_GETITEMRECT, 0, &mut first as *mut _ as isize) == 0
+            || first.left != 0
+        {
+            return false;
+        }
+        let mut area = RECT::default();
+        GetClientRect(self.list, &mut area);
+        let height = first.bottom - first.top;
+        if height <= 0 || first.top < 0 || area.bottom <= first.top {
+            return false;
+        }
+        let count = self
+            .rows
+            .len()
+            .min(((area.bottom - first.top + height - 1) / height) as usize);
+        if count > self.display_rows.len() || count > row_bitmap::MAX_LINES {
+            return false;
+        }
+        let mut clip = RECT::default();
+        GetClipBox(dc, &mut clip);
+        let mut lines = Vec::with_capacity(count);
+        for i in 0..count {
+            let top = first.top + i as i32 * height;
+            if top >= clip.bottom || top + height <= clip.top {
+                continue;
+            }
+            let Some(row) = self.display_row(i) else {
+                return false;
+            };
+            let key = row_bitmap::LineKey {
+                widths,
+                width,
+                height,
+                icon: (self.icon_list != 0).then(|| row.icon.index(&self.icons)),
+            };
+            lines.push((top, row, key));
+        }
+        let mut surface = self.paint_surface.take();
+        let painted =
+            row_bitmap::Surface::page(&mut surface, dc, &lines, |dc, bounds, row, key| {
+                self.paint_cells(dc, bounds, row, key, false)
+            });
+        self.paint_surface = surface;
+        if !painted {
+            return false;
+        }
+        self.draw_list_tail(dc);
+        true
+    }
+    unsafe fn column_geometry(&self) -> ([i32; 5], i32) {
+        let mut client = RECT::default();
+        GetClientRect(self.list, &mut client);
+        (
+            std::array::from_fn(|i| SendMessageW(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32),
+            client.right,
+        )
+    }
     unsafe fn draw_result(&mut self, draw: &DRAWITEMSTRUCT) {
         let item = draw.itemID as usize;
         let Some(row) = self.display_row(item) else {
@@ -4313,13 +4576,10 @@ impl App {
         let dc = draw.hDC;
         let bounds = draw.rcItem;
         let selected = draw.itemState & ODS_SELECTED != 0;
-        let mut client = RECT::default();
-        GetClientRect(self.list, &mut client);
+        let (widths, width) = self.paint_columns.unwrap_or_else(|| self.column_geometry());
         let geometry = row_bitmap::LineKey {
-            widths: std::array::from_fn(|i| {
-                SendMessageW(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32
-            }),
-            width: client.right,
+            widths,
+            width,
             height: bounds.bottom - bounds.top,
             icon: (self.icon_list != 0).then(|| row.icon.index(&self.icons)),
         };
@@ -4436,15 +4696,20 @@ impl App {
             layout.paint(dc, label, original, self.text_height);
         } else {
             let matches = row.matches.get(column).map_or(&[][..], Vec::as_slice);
-            let layout = CellTextLayout::measure(
-                dc,
-                label,
-                original,
-                matches,
-                self.font,
-                self.dpi,
-                column == 2,
-            );
+            let layout = self
+                .advances
+                .measure(label, original, matches, self.font, self.dpi, column == 2)
+                .unwrap_or_else(|| {
+                    CellTextLayout::measure(
+                        dc,
+                        label,
+                        original,
+                        matches,
+                        self.font,
+                        self.dpi,
+                        column == 2,
+                    )
+                });
             layout.paint(dc, label, original, self.text_height);
             let bytes = layout.shortened.as_deref().map_or(0, std::mem::size_of_val)
                 + std::mem::size_of_val(&*layout.highlights);
@@ -4943,8 +5208,56 @@ impl App {
             return false;
         }
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+        let first = msg.lParam & (1isize << 30) == 0;
+        let plain = GetKeyState(VK_SHIFT as i32) >= 0 && GetKeyState(VK_MENU as i32) >= 0;
         match msg.wParam as u16 {
+            VK_F1 => {
+                if first {
+                    self.show_help();
+                }
+                true
+            }
+            key if ctrl && plain && key == b'D' as u16 => {
+                if first {
+                    self.notice =
+                        crate::bookmarks::add(&self.settings.query, self.search_options())
+                            .unwrap_or_else(|e| e);
+                    self.panel.refresh_bookmarks();
+                    self.update_status();
+                }
+                true
+            }
+            key if ctrl && plain && key == b'B' as u16 => {
+                if first {
+                    self.show_bookmarks();
+                }
+                true
+            }
+            VK_SPACE if !ctrl && plain && GetFocus() == self.list => {
+                if first {
+                    self.show_preview();
+                }
+                true
+            }
+            VK_RETURN if ctrl && plain && GetFocus() == self.list => {
+                if first
+                    && let Some(item) = self.selected()
+                    && let Some(path) = self.result_path(item)
+                {
+                    let events = self.events.clone();
+                    std::thread::spawn(move || {
+                        if let Err(err) = platform::reveal_path(&path) {
+                            events.send(AppEvent::Error(err));
+                        }
+                    });
+                }
+                true
+            }
             VK_ESCAPE => {
+                if !self.panel.hwnd.is_null() {
+                    self.panel.close();
+                    return true;
+                }
                 self.hide();
                 true
             }
@@ -5089,6 +5402,7 @@ impl App {
         DestroyWindow(self.hwnd);
     }
     unsafe fn show(&self) {
+        KillTimer(self.hwnd, IDLE_TIMER);
         ShowWindow(
             self.hwnd,
             if IsIconic(self.hwnd) != 0 {
@@ -5107,6 +5421,8 @@ impl App {
         }
     }
     unsafe fn hide(&mut self) {
+        self.panel.close();
+        SetTimer(self.hwnd, IDLE_TIMER, 120000, None);
         self.remember_geometry();
         let _ = self.settings.save();
         SetFocus(null_mut());
@@ -5210,12 +5526,14 @@ impl App {
             text
         };
         if *self.status_text.borrow() != text {
-            let error_changed = self.status_text.borrow().starts_with("정규식 오류")
-                != text.starts_with("정규식 오류");
+            let error_changed = search_chrome::input_error(&self.status_text.borrow())
+                != search_chrome::input_error(&text);
             let accessible = wide(&text);
             *self.status_text.borrow_mut() = text;
-            // SS_OWNERDRAW already requests a redraw for WM_SETTEXT.
-            SetWindowTextW(self.status, accessible.as_ptr());
+            // Store the accessible caption immediately but let WM_PAINT
+            // coalesce redraws. The static's WM_SETTEXT draws synchronously.
+            DefWindowProcW(self.status, WM_SETTEXT, 0, accessible.as_ptr() as isize);
+            InvalidateRect(self.status, null(), 0);
             if error_changed {
                 InvalidateRect(self.query_frame, null(), 0);
             }
@@ -5269,7 +5587,15 @@ impl App {
         search_chrome::fill(draw.hDC, &draw.rcItem, surface);
         SetTextColor(draw.hDC, if disabled { MUTED } else { FG });
         SetBkMode(draw.hDC, TRANSPARENT as i32);
-        SelectObject(draw.hDC, self.font);
+        let control_font = SendMessageW(draw.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+        SelectObject(
+            draw.hDC,
+            if control_font.is_null() {
+                self.font
+            } else {
+                control_font
+            },
+        );
         let mut rect = draw.rcItem;
         let text = if draw.CtlID == INDEX_MENU as u32 {
             let padding = (10 * self.dpi / 96) as i32;
@@ -5372,7 +5698,7 @@ impl App {
         } else {
             self.settings_window
         };
-        let answer = MessageBoxW(owner, wide(&format!("현재 v{} → 새 버전 v{}\n\n업데이트를 다운로드하고 앱을 다시 실행할까요?\n저장된 설정과 인덱스는 유지됩니다. 저장하지 않은 설정은 적용되지 않습니다.", updater::VERSION, release.version)).as_ptr(), wide("Hyperfinder 업데이트").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        let answer = MessageBoxW(owner, wide(&format!("현재 v{} → 새 버전 v{}\n\n앱과 등록된 백그라운드 인덱서를 함께 업데이트할까요?\n인덱서 교체 시 관리자 승인이 필요합니다. 앱을 다시 실행합니다.\n저장된 설정과 인덱스는 유지됩니다. 저장하지 않은 설정은 적용되지 않습니다.", updater::VERSION, release.version)).as_ptr(), wide("Hyperfinder 업데이트").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
         if answer != IDYES {
             return;
         }
@@ -5457,6 +5783,7 @@ impl App {
             self as *mut App as _,
         );
         self.refresh_release_controls();
+        self.refresh_indexer_button();
         SetFocus(GetDlgItem(self.settings_window, SAVE_SETTINGS as i32));
     }
     unsafe fn settings_controls(&mut self, hwnd: HWND) {
@@ -5470,13 +5797,7 @@ impl App {
         let place = |child, x, y, width, height| {
             MoveWindow(child, s(x), s(y), s(width), s(height), 1);
         };
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &dark as *const _ as _,
-            4,
-        );
+        Self::dark_title(hwnd);
         let label = self.control("Static", "전역 단축키", 0, 210, hwnd);
         place(label, 16, 14, 530, 24);
         self.hotkey_edit = self.control(
@@ -5944,6 +6265,40 @@ unsafe extern "system" fn list_subclass(
         }
         RemoveWindowSubclass(hwnd, Some(list_subclass), id);
         return DefSubclassProc(hwnd, message, w, l);
+    }
+    // Column widths are constant for a single synchronous list paint.
+    // Restore the previous scope for nested print/paint messages.
+    if matches!(message, WM_PAINT | WM_PRINTCLIENT) {
+        let app = data as *mut App;
+        let prior = (*app).paint_columns;
+        (*app).paint_columns = Some((*app).column_geometry());
+        // A plain first-page replacement already has its own buffered surface.
+        // Consume only a body-only update. Header, scrolling, focus, selection,
+        // drag and print requests stay with the native virtual list.
+        if message == WM_PAINT
+            && w == 0
+            && std::mem::take(&mut (*app).pending_body_paint)
+            && !(*app).list_frozen
+            && !(*app).rows.is_empty()
+            && !(*app).drag_active
+        {
+            let mut dirty = RECT::default();
+            if GetUpdateRect(hwnd, &mut dirty, 0) != 0 && dirty.top >= (*app).header_height() {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let ok = !dc.is_null() && (*app).paint_first_page(dc);
+                EndPaint(hwnd, &paint);
+                if ok {
+                    (*app).paint_columns = prior;
+                    return 0;
+                }
+                // Geometry or selection may have changed since invalidation.
+                InvalidateRect(hwnd, &dirty, 0);
+            }
+        }
+        let result = DefSubclassProc(hwnd, message, w, l);
+        (*app).paint_columns = prior;
+        return result;
     }
     let app = &*(data as *const App);
     if message == WM_GETOBJECT {
@@ -6654,6 +7009,42 @@ mod watcher_tests {
         for n in 0..12_000 {
             let path = PathBuf::from(format!(r"c:\work\project-{n}\out\a.tmp"));
             assert!(path.ancestors().any(|p| batch.paths.get(p) == Some(&true)));
+        }
+    }
+    #[test]
+    fn large_scope_merge_covers_children_and_keeps_independent_roots() {
+        let mut batch = WatchBatch {
+            roots: vec![r"c:\work".into(), r"d:\other".into()],
+            ..Default::default()
+        };
+        batch.add(modified(r"D:\Other\Keep\one.txt".into()));
+        let changes: Vec<PathBuf> = (0..6000)
+            .map(|i| format!(r"C:\Work\Group-{}\nested-{}\out\item.tmp", i % 100, i).into())
+            .collect();
+        for path in &changes {
+            batch.add(modified(path.clone()));
+        }
+        assert!(batch.compacted && !batch.overflow);
+        assert!(batch.paths.len() <= MAX_DIRTY_FOLDERS && batch.bytes <= MAX_WATCH_BYTES);
+        assert_eq!(
+            batch.originals.get(Path::new(r"d:\other\keep")).unwrap(),
+            Path::new(r"D:\Other\Keep")
+        );
+        for path in &changes {
+            assert!(
+                watch_key(path)
+                    .ancestors()
+                    .any(|p| batch.paths.get(p) == Some(&true))
+            );
+        }
+        for scope in batch.paths.keys() {
+            assert!(batch.roots.iter().any(|root| scope.starts_with(root)));
+            assert!(
+                !scope
+                    .ancestors()
+                    .skip(1)
+                    .any(|p| batch.paths.contains_key(p))
+            );
         }
     }
     #[test]

@@ -90,6 +90,9 @@ fn stage_snapshot(source: &std::path::Path, data: &std::path::Path, settings: &m
     let mut index = cache::load(source, &settings.roots).unwrap();
     let watched = data.join("watched");
     std::fs::create_dir(&watched).unwrap();
+    // Service snapshots exclude the indexer and settings directories. Keep
+    // that metadata in sync or a cold cache miss launches an unrelated scan.
+    settings.excluded_folders = index.excluded_folders.iter().map(PathBuf::from).collect();
     index.roots = vec![watched.to_string_lossy().into_owned()];
     settings.roots = vec![watched];
     cache::save(&data.join("index.bin"), &index).unwrap();

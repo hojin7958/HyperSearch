@@ -22,7 +22,7 @@ const NODE_REPARSE: u16 = 2;
 // QFMFT003 stores these integer fields in declaration order, little endian.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct Node {
+struct DiskNode {
     frn: u64,
     parent: u64,
     name: u32,
@@ -32,9 +32,9 @@ struct Node {
     created: i64,
     modified: i64,
 }
-const _: () = assert!(std::mem::size_of::<Node>() == 48);
+const _: () = assert!(std::mem::size_of::<DiskNode>() == 48);
 
-impl Node {
+impl DiskNode {
     #[cfg(target_endian = "big")]
     fn swap_bytes(&mut self) {
         self.frn = self.frn.swap_bytes();
@@ -48,8 +48,56 @@ impl Node {
     }
 }
 
+// Keep the QFMFT003 wire layout unchanged. In memory the normal timestamps
+// are UNIX seconds. Rare outliers travel with their node via an exception ID,
+// so sorting, hard links and row deletion never invalidate a timestamp.
+#[derive(Default, Clone, Copy, Debug)]
+struct Node {
+    frn: u64,
+    parent: u64,
+    size: u64,
+    name: u32,
+    name_len: u16,
+    flags: u16,
+    created: u32,
+    modified: u32,
+}
+const _: () = assert!(std::mem::size_of::<Node>() == 40);
+const WIDE: u32 = 0xfc00_0000;
+#[derive(Default)]
+struct Times(Vec<i64>);
+impl Times {
+    fn encode(&mut self, time: i64) -> u32 {
+        if time == MISSING_TIME {
+            return u32::MAX;
+        }
+        if (time as u64) < WIDE as u64 {
+            return time as u32;
+        }
+        // 67M exception IDs exceed both the 10M-node format limit and
+        // the number of timestamps possible in a 1 GiB sidecar.
+        let key = WIDE + self.0.len() as u32;
+        self.0.push(time);
+        key
+    }
+    #[inline]
+    fn decode(&self, time: u32) -> i64 {
+        if time < WIDE {
+            time as i64
+        } else if time == u32::MAX {
+            MISSING_TIME
+        } else {
+            self.0[(time - WIDE) as usize]
+        }
+    }
+    fn optional(&self, time: u32) -> Option<i64> {
+        (time != u32::MAX).then(|| self.decode(time))
+    }
+}
+
 #[derive(Default)]
 struct Snapshot {
+    times: Times,
     drive: u8,
     serial: u64,
     journal_id: u64,
@@ -85,8 +133,8 @@ impl Snapshot {
                 flags: (if parsed.is_dir { NODE_DIRECTORY } else { 0 })
                     | (if parsed.is_reparse { NODE_REPARSE } else { 0 }),
                 size: parsed.size.unwrap_or(MISSING_SIZE),
-                created: parsed.created.unwrap_or(MISSING_TIME),
-                modified: parsed.modified.unwrap_or(MISSING_TIME),
+                created: self.times.encode(parsed.created.unwrap_or(MISSING_TIME)),
+                modified: self.times.encode(parsed.modified.unwrap_or(MISSING_TIME)),
             });
         }
         Ok(())
@@ -155,8 +203,8 @@ fn merge_extensions(
         if let Some(meta) = snapshot.nodes.get(found).filter(|n| n.frn == base) {
             extension.is_dir = meta.flags & NODE_DIRECTORY != 0;
             extension.is_reparse = meta.flags & NODE_REPARSE != 0;
-            extension.created = (meta.created != MISSING_TIME).then_some(meta.created);
-            extension.modified = (meta.modified != MISSING_TIME).then_some(meta.modified);
+            extension.created = snapshot.times.optional(meta.created);
+            extension.modified = snapshot.times.optional(meta.modified);
             extension.size = (meta.size != MISSING_SIZE).then_some(meta.size);
         } else if let Some(meta) = nameless_bases.get(&base) {
             extension.is_dir = meta.is_dir;
@@ -174,6 +222,7 @@ fn merge_extensions(
         }
         additions.push(extension);
     }
+    let old_len = snapshot.nodes.len();
     for extension in additions {
         snapshot.add(&extension)?;
     }
@@ -189,8 +238,51 @@ fn merge_extensions(
             snapshot.add(&base)?;
         }
     }
-    snapshot.nodes.sort_unstable_by_key(|n| n.frn & FRN_MASK);
+    // Base records arrive in MFT order. Sort only the extension names.
+    let mut extra = snapshot.nodes.split_off(old_len);
+    extra.sort_by_key(|n| n.frn & FRN_MASK);
+    merge_tail(&mut snapshot.nodes, extra);
     Ok(())
+}
+
+// Probe from the current merge cursor, not the end of the full snapshot.
+// Disjoint runs of length r cost O(1 + log(r + 1)) comparisons. The combined
+// work after sorting the edits stays linear, including dense replacements.
+fn matching_run(len: usize, matches: impl Fn(usize) -> bool) -> usize {
+    let mut lo = 0;
+    let mut hi = 1;
+    while hi <= len && matches(hi - 1) {
+        lo = hi;
+        hi *= 2;
+    }
+    hi = hi.min(len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if matches(mid) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Append a sorted group by shifting each original run at most once. Keep
+/// base names first when merging another name for an existing hard link.
+fn merge_tail(nodes: &mut Vec<Node>, extra: Vec<Node>) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut end = nodes.len();
+    let mut out = end + extra.len();
+    nodes.resize(out, Node::default());
+    for node in extra.into_iter().rev() {
+        let pos = end
+            - matching_run(end, |i| {
+                (nodes[end - 1 - i].frn & FRN_MASK) > (node.frn & FRN_MASK)
+            });
+        let dest = out - (end - pos);
+        nodes.copy_within(pos..end, dest);
+        nodes[dest - 1] = node;
+        out = dest - 1;
+        end = pos;
+    }
 }
 
 fn affected_parent_references(
@@ -1008,25 +1100,13 @@ mod win {
                     }
                 }
             }
-            snapshot
-                .nodes
-                .retain(|n| !affected.contains(&(n.frn & FRN_MASK)));
-            for parsed in &refreshed {
-                snapshot.add(parsed)?;
+            let mut changes_by_slot = HashMap::with_capacity(affected.len());
+            changes_by_slot.extend(affected.into_iter().map(|slot| (slot, None)));
+            for parsed in refreshed {
+                changes_by_slot.insert(parsed.frn & FRN_MASK, Some(parsed));
             }
-            snapshot.nodes.sort_unstable_by_key(|n| n.frn & FRN_MASK);
+            merge_records(snapshot, &changes_by_slot)?;
             snapshot.next_usn = next;
-            // Reclaim names belonging to removed/replaced records.
-            let used: usize = snapshot.nodes.iter().map(|n| n.name_len as usize).sum();
-            if snapshot.names.len() > used + 8 * 1024 * 1024 {
-                let mut names = Vec::with_capacity(used);
-                for node in &mut snapshot.nodes {
-                    let old = node.name as usize;
-                    node.name = names.len() as u32;
-                    names.extend_from_slice(&snapshot.names[old..old + node.name_len as usize]);
-                }
-                snapshot.names = names;
-            }
             Ok(changes.len())
         }
 
@@ -1092,13 +1172,20 @@ mod win {
                         });
                     }
                 }
-                snapshot.nodes.retain(|n| !replaced.contains(&n.frn));
-                for parsed in replacements {
-                    snapshot.add(&parsed)?;
-                    hydrated += 1;
+                if !replacements.is_empty() {
+                    hydrated += replacements.len();
+                    let edits = replacements
+                        .into_iter()
+                        .map(|p| (p.frn & FRN_MASK, Some(p)))
+                        .collect();
+                    merge_records(snapshot, &edits)?;
                 }
             }
-            snapshot.nodes.sort_unstable_by_key(|n| n.frn & FRN_MASK);
+            // Reclaim capacity left by a full MFT enumeration even if USN
+            // hydration did not have any metadata to replace.
+            snapshot.nodes.shrink_to(snapshot.nodes.len() + 16_384);
+            snapshot.names.shrink_to_fit();
+            snapshot.times.0.shrink_to_fit();
             Ok(hydrated)
         }
     }
@@ -1136,6 +1223,158 @@ mod win {
         Ok(grouped)
     }
 
+    // For a whole drive each parent is a directory record, without path-based
+    // scope checks. Build the compact tree directly, preserving public folder
+    // and row order even when a child is encountered before the parent.
+    fn append_volume(index: &mut Index, snapshot: &Snapshot, root: &str) -> Result<bool, String> {
+        const NONE: u32 = u32::MAX;
+        struct Dir {
+            source: usize,
+            node: u32,
+            folder: u32,
+        }
+        let n = snapshot.nodes.len();
+        if !(65_536..=10_000_000).contains(&n) {
+            return Ok(false);
+        }
+        // Only directories need a slot. Sparse file numbers (including the
+        // replay fixture) must neither allocate an unbounded map nor disable it.
+        let limit = (n * 3).min(16_000_000);
+        let max = snapshot
+            .nodes
+            .iter()
+            .rev()
+            .find(|node| node.flags & NODE_DIRECTORY != 0)
+            .map_or(5, |v| (v.frn & FRN_MASK) as usize)
+            .max(5);
+        if max > limit {
+            return Ok(false);
+        }
+        let mut map = vec![NONE; max + 1];
+        let mut dirs = Vec::with_capacity(n / 6);
+        for (source, v) in snapshot.nodes.iter().enumerate() {
+            let slot = (v.frn & FRN_MASK) as usize;
+            if v.flags & NODE_DIRECTORY != 0 || slot == 5 {
+                if slot > max {
+                    return Ok(false);
+                }
+                if map[slot] != NONE {
+                    // Multiple names of one directory share the first FRN,
+                    // just as the general by_frn.entry(...).or_insert path.
+                    let prior: &Dir = &dirs[map[slot] as usize];
+                    if snapshot.nodes[prior.source].frn != v.frn {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                map[slot] = dirs.len() as u32;
+                dirs.push(Dir {
+                    source,
+                    node: NONE,
+                    folder: NONE,
+                });
+            }
+        }
+        let Some(&root_dir) = map.get(5).filter(|&&id| id != NONE) else {
+            return Ok(false);
+        };
+        struct Tree<'a> {
+            source: &'a Snapshot,
+            dirs: Vec<Dir>,
+            map: Vec<u32>,
+            root: u32,
+        }
+        impl Tree<'_> {
+            fn lookup(&self, frn: u64) -> Option<usize> {
+                let id = *self.map.get((frn & FRN_MASK) as usize)? as usize;
+                let dir = self.dirs.get(id)?;
+                (self.source.nodes[dir.source].frn == frn).then_some(id)
+            }
+            fn resolve(
+                &mut self,
+                id: usize,
+                folders: &mut crate::model::FolderStore,
+                depth: u16,
+            ) -> Option<u32> {
+                let dir = &self.dirs[id];
+                if dir.node != NONE {
+                    return Some(dir.node);
+                }
+                if depth > 256 {
+                    return None;
+                }
+                let node = &self.source.nodes[dir.source];
+                if node.parent == node.frn || node.flags & NODE_REPARSE != 0 {
+                    return None;
+                }
+                let parent = self.lookup(node.parent)?;
+                let previous = self.resolve(parent, folders, depth + 1)?;
+                let next = folders.append_ntfs_node(
+                    previous,
+                    previous != self.root,
+                    self.source.name(node),
+                );
+                self.dirs[id].node = next;
+                Some(next)
+            }
+        }
+        let folders = &mut index.folders;
+        let root_node = folders.append_ntfs_node(NONE, false, root);
+        dirs[root_dir as usize].node = root_node;
+        let mut tree = Tree {
+            source: snapshot,
+            dirs,
+            map,
+            root: root_node,
+        };
+        let mut writer = index.entries.bulk_writer(n, snapshot.names.len());
+        let mut last = None;
+        for node in &snapshot.nodes {
+            if node.frn & FRN_MASK < 16 {
+                continue;
+            }
+            let parent = if let Some((_, id)) = last.filter(|&(v, _)| v == node.parent) {
+                id
+            } else if let Some(id) = tree.lookup(node.parent) {
+                last = Some((node.parent, id));
+                id
+            } else {
+                index.skipped += 1;
+                continue;
+            };
+            let Some(parent_node) = tree.resolve(parent, folders, 0) else {
+                index.skipped += 1;
+                continue;
+            };
+            if tree.dirs[parent].folder == NONE {
+                tree.dirs[parent].folder = folders.publish_ntfs_node(parent_node)?;
+            }
+            let name = snapshot.name(node);
+            let is_dir = node.flags & NODE_DIRECTORY != 0;
+            writer.push(EntryView {
+                name,
+                parent: tree.dirs[parent].folder,
+                size: (!is_dir && node.size != MISSING_SIZE).then_some(node.size),
+                created: snapshot.times.optional(node.created),
+                modified: snapshot.times.optional(node.modified),
+                is_dir,
+            });
+            if is_dir && node.flags & NODE_REPARSE == 0 {
+                let child = tree.map[(node.frn & FRN_MASK) as usize] as usize;
+                let dir = &mut tree.dirs[child];
+                if dir.node == NONE {
+                    dir.node =
+                        folders.append_ntfs_node(parent_node, parent_node != root_node, name);
+                }
+                if dir.folder == NONE {
+                    dir.folder = folders.publish_ntfs_node(dir.node)?;
+                }
+            }
+        }
+        index.skipped += snapshot.skipped;
+        Ok(true)
+    }
+
     pub(super) fn append_index(
         index: &mut Index,
         snapshot: &Snapshot,
@@ -1143,6 +1382,18 @@ mod win {
     ) -> Result<(), String> {
         let root = format!("{}:\\", snapshot.drive as char);
         let whole_volume = roots.len() == 1 && roots[0] == normalized(&root);
+        if whole_volume && append_volume(index, snapshot, &root)? {
+            return Ok(());
+        }
+        append_index_reference(index, snapshot, roots, root, whole_volume)
+    }
+    fn append_index_reference(
+        index: &mut Index,
+        snapshot: &Snapshot,
+        roots: &[String],
+        root: String,
+        whole_volume: bool,
+    ) -> Result<(), String> {
         #[derive(Clone, Copy)]
         enum Scope {
             Inside,
@@ -1309,8 +1560,8 @@ mod win {
                 name,
                 parent: folder,
                 size: (!is_dir && node.size != MISSING_SIZE).then_some(node.size),
-                created: (node.created != MISSING_TIME).then_some(node.created),
-                modified: (node.modified != MISSING_TIME).then_some(node.modified),
+                created: snapshot.times.optional(node.created),
+                modified: snapshot.times.optional(node.modified),
                 is_dir,
             });
             if is_dir && node.flags & NODE_REPARSE == 0 {
@@ -1352,6 +1603,10 @@ mod win {
         public_changes: HashMap<String, crate::resident_delta::Change>,
         delta_dirty: bool,
         structural: bool,
+        // A directory move changes paths even for descendants with no USN
+        // record. Keep those branches at their last published state, without
+        // delaying independent changes on the rest of the volume.
+        deferred_trees: HashSet<String>,
     }
     impl ResidentIndex {
         pub fn new(roots: Vec<PathBuf>, excluded: Vec<PathBuf>, sidecar: Option<&Path>) -> Self {
@@ -1384,6 +1639,7 @@ mod win {
                 public_changes: HashMap::new(),
                 delta_dirty: false,
                 structural: false,
+                deferred_trees: HashSet::new(),
             }
         }
         pub fn configure(&mut self, roots: Vec<PathBuf>, excluded: Vec<PathBuf>) {
@@ -1421,14 +1677,43 @@ mod win {
                     > 8 * 1024 * 1024
         }
         pub fn needs_checkpoint(&self) -> bool {
-            self.structural
-                || self.public_changes.len() > 32_768
-                || self
+            !self.can_publish_delta() || !self.deferred_trees.is_empty()
+        }
+        pub fn can_publish_delta(&self) -> bool {
+            !self.structural
+                && self.public_changes.len() <= 32_768
+                && self
                     .public_changes
                     .values()
                     .map(|c| c.path.len() + c.entry.as_ref().map_or(0, |e| e.name.len()) + 256)
                     .sum::<usize>()
-                    > 8 * 1024 * 1024
+                    <= 8 * 1024 * 1024
+        }
+        fn collect_changes(
+            &mut self,
+            changes: Vec<crate::resident_delta::Change>,
+            deferred: Vec<String>,
+        ) {
+            for tree in deferred {
+                if self.deferred_trees.len() >= 4096 {
+                    self.structural = true;
+                    break;
+                }
+                self.deferred_trees.insert(tree.to_lowercase());
+            }
+            for change in changes {
+                let key = change.path.to_lowercase();
+                if !self.deferred_trees.is_empty()
+                    && (self.deferred_trees.contains(&key)
+                        || key
+                            .match_indices('\\')
+                            .any(|(at, _)| self.deferred_trees.contains(&key[..at])))
+                {
+                    continue;
+                }
+                self.delta_dirty = true;
+                self.public_changes.insert(key, change);
+            }
         }
         pub fn delta(
             &self,
@@ -1569,18 +1854,16 @@ mod win {
                     &self.excluded,
                     &self.private_roots,
                 ) {
-                    Ok((count, relevant, raw_changed, public_changes, structural)) => {
+                    Ok((count, relevant, raw_changed, public_changes, deferred)) => {
                         self.changed_records += count as u64;
                         self.dirty |= relevant;
                         self.raw_dirty |= raw_changed;
-                        self.delta_dirty |= !public_changes.is_empty();
-                        self.structural |= structural;
-                        for change in public_changes {
-                            self.public_changes
-                                .insert(change.path.to_lowercase(), change);
-                        }
                         self.caught_up &=
                             journal.is_some_and(|(_, target, _)| state.snapshot.next_usn >= target);
+                        if state.pending.len() >= 65_536 {
+                            merge_pending(state)?;
+                        }
+                        self.collect_changes(public_changes, deferred);
                     }
                     Err(error) => {
                         self.caught_up = false;
@@ -1590,9 +1873,6 @@ mod win {
                             serde_json::json!({"drive":(drive as char).to_string(),"reason":error}),
                         );
                     }
-                }
-                if state.pending.len() >= 65_536 {
-                    merge_pending(state)?;
                 }
             }
             Ok(())
@@ -1604,11 +1884,20 @@ mod win {
             roots: &[PathBuf],
             excluded: &[PathBuf],
             private_roots: &[PathBuf],
-        ) -> Result<(usize, bool, bool, Vec<crate::resident_delta::Change>, bool), String> {
+        ) -> Result<
+            (
+                usize,
+                bool,
+                bool,
+                Vec<crate::resident_delta::Change>,
+                Vec<String>,
+            ),
+            String,
+        > {
             let (changes, next) = volume.changed_batch(&state.snapshot, 4096, cancel)?;
             if changes.is_empty() {
                 state.snapshot.next_usn = next;
-                return Ok((0, false, false, Vec::new(), false));
+                return Ok((0, false, false, Vec::new(), Vec::new()));
             }
             let mut updates = HashMap::new();
             let mut parents = HashSet::new();
@@ -1628,9 +1917,8 @@ mod win {
                     for name in &p.names {
                         parents.insert(name.parent);
                     }
-                    updates.insert(p.frn & FRN_MASK, Some(p.clone()));
                 }
-                updates.entry(number).or_insert(parsed);
+                stage_record(&mut updates, number, parsed);
             }
             for parent in parents {
                 if updates.contains_key(&(parent & FRN_MASK)) {
@@ -1659,37 +1947,18 @@ mod win {
             let raw_changed = !updates.is_empty();
             let mut public_changes = Vec::new();
             let mut structure_candidates = HashSet::new();
+            let mut deferred = Vec::new();
             for number in updates.keys() {
                 let old = live_record(state, *number);
                 let new = updates.get(number).and_then(|r| r.as_ref());
-                let names = |p: &Parsed| {
-                    let mut names: Vec<_> = p
-                        .names
-                        .iter()
-                        .filter(|n| n.namespace != 2)
-                        .map(|n| (n.parent, n.name.clone()))
-                        .collect();
-                    names.sort_unstable();
-                    names
-                };
-                let structural = match (old.as_ref(), new) {
-                    (Some(a), Some(b)) => {
-                        (a.is_dir || b.is_dir)
-                            && (a.is_dir != b.is_dir
-                                || a.is_reparse != b.is_reparse
-                                || names(a) != names(b))
-                    }
-                    (Some(a), None) => a.is_dir,
-                    (None, Some(b)) => b.is_dir,
-                    _ => false,
-                };
-                if structural {
+                let (defer_old, defer_new) = deferred_sides(old.as_ref(), new);
+                if defer_new {
                     structure_candidates.insert(*number);
                 }
                 if let Some(old) = old {
                     let entries = public_records(state, &old, roots, excluded);
-                    if !entries.is_empty() && structural {
-                        structure_candidates.insert(u64::MAX);
+                    if defer_old {
+                        deferred.extend(entries.iter().map(|(path, _)| path.clone()));
                     }
                     public_changes.extend(
                         entries
@@ -1704,8 +1973,8 @@ mod win {
             for number in numbers {
                 if let Some(record) = live_record(state, number) {
                     let entries = public_records(state, &record, roots, excluded);
-                    if !entries.is_empty() && structure_candidates.contains(&number) {
-                        structure_candidates.insert(u64::MAX);
+                    if structure_candidates.contains(&number) {
+                        deferred.extend(entries.iter().map(|(path, _)| path.clone()));
                     }
                     public_changes.extend(entries.into_iter().map(|(path, entry)| {
                         crate::resident_delta::Change {
@@ -1722,7 +1991,7 @@ mod win {
                 relevant,
                 raw_changed,
                 public_changes,
-                structure_candidates.contains(&u64::MAX),
+                deferred,
             ))
         }
         pub fn checkpoint(&mut self, output: &Path) -> Result<usize, String> {
@@ -1766,8 +2035,12 @@ mod win {
             self.dirty = false;
             self.raw_dirty = false;
             self.public_changes.clear();
+            if self.public_changes.capacity() > 4096 {
+                self.public_changes.shrink_to(256);
+            }
             self.delta_dirty = false;
             self.structural = false;
+            self.deferred_trees.clear();
             Ok(index.len())
         }
         pub fn checkpoint_unchanged(
@@ -1787,29 +2060,115 @@ mod win {
             Ok(())
         }
     }
+    // complete_record follows an attribute-list extension to its base. A
+    // former file slot may now be that extension and must lose its old row.
+    // Never place the base under the extension's number, even transiently.
+    fn stage_record(
+        updates: &mut HashMap<u64, Option<Parsed>>,
+        number: u64,
+        parsed: Option<Parsed>,
+    ) {
+        updates.entry(number).or_insert(None);
+        if let Some(record) = parsed {
+            updates.insert(record.frn & FRN_MASK, Some(record));
+        }
+    }
+
     fn merge_pending(state: &mut LiveVolume) -> Result<(), String> {
         if state.pending.is_empty() {
             return Ok(());
         }
-        state
-            .snapshot
-            .nodes
-            .retain(|n| !state.pending.contains_key(&(n.frn & FRN_MASK)));
-        for record in state.pending.values().flatten() {
-            state.snapshot.add(record)?;
-        }
+        merge_records(&mut state.snapshot, &state.pending)?;
         state.pending.clear();
-        state
-            .snapshot
-            .nodes
-            .sort_unstable_by_key(|n| n.frn & FRN_MASK);
-        let mut names = Vec::new();
-        for node in &mut state.snapshot.nodes {
-            let start = node.name as usize;
-            node.name = u32::try_from(names.len()).map_err(|_| "NTFS 이름 풀 한도 초과")?;
-            names.extend_from_slice(&state.snapshot.names[start..start + node.name_len as usize]);
+        if state.pending.capacity() > 8192 {
+            state.pending.shrink_to(4096);
         }
-        state.snapshot.names = names;
+        Ok(())
+    }
+    fn merge_records(
+        snapshot: &mut Snapshot,
+        pending: &HashMap<u64, Option<Parsed>>,
+    ) -> Result<(), String> {
+        // Every name (including hard links) of an affected slot is replaced
+        // as a group. Finish fallible parsing and allocation before editing
+        // the old rows, so a failure leaves the overlay usable.
+        let mut edits: Vec<_> = pending.iter().collect();
+        edits.sort_unstable_by_key(|(id, _)| **id);
+        let mut delta = Snapshot::default();
+        let mut ranges = Vec::new();
+        let mut last = 0;
+        let mut removed = 0;
+        for (id, record) in edits {
+            let from = last
+                + matching_run(snapshot.nodes.len() - last, |i| {
+                    snapshot.nodes[last + i].frn & FRN_MASK < *id
+                });
+            let end = from
+                + matching_run(snapshot.nodes.len() - from, |i| {
+                    snapshot.nodes[from + i].frn & FRN_MASK == *id
+                });
+            if end > from {
+                ranges.push(from..end);
+                removed += end - from;
+            }
+            last = end;
+            if let Some(record) = record {
+                if record.frn & FRN_MASK != *id {
+                    return Err("NTFS 레코드 번호 불일치".into());
+                }
+                delta.add(record)?;
+            }
+        }
+        let new_len = snapshot.nodes.len() - removed + delta.nodes.len();
+        if new_len > 10_000_000 || snapshot.names.len() + delta.names.len() > u32::MAX as usize {
+            return Err("NTFS 저장 한도 초과".into());
+        }
+        let nodes = &mut snapshot.nodes;
+        if new_len > nodes.capacity() {
+            nodes
+                .try_reserve_exact(new_len - nodes.len() + 16_384)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut names = Vec::new();
+        names
+            .try_reserve_exact(snapshot.names.len() + delta.names.len())
+            .map_err(|e| e.to_string())?;
+        // Delta offsets are already relative to this prefix. Remap survivors
+        // once, discarding names and exceptional times of deleted files.
+        names.extend_from_slice(&delta.names);
+        let mut source = 0;
+        let mut target = 0;
+        for removed in ranges
+            .into_iter()
+            .chain(std::iter::once(nodes.len()..nodes.len()))
+        {
+            if target != source {
+                nodes.copy_within(source..removed.start, target);
+            }
+            target += removed.start - source;
+            source = removed.end;
+        }
+        nodes.truncate(target);
+        for node in nodes.iter_mut() {
+            let old = node.name as usize;
+            node.name = names.len() as u32;
+            names.extend_from_slice(&snapshot.names[old..old + node.name_len as usize]);
+            if (WIDE..u32::MAX).contains(&node.created) {
+                node.created = delta.times.encode(snapshot.times.decode(node.created));
+            }
+            if (WIDE..u32::MAX).contains(&node.modified) {
+                node.modified = delta.times.encode(snapshot.times.decode(node.modified));
+            }
+        }
+        if names.capacity().saturating_sub(names.len()) > 8 * 1024 * 1024 {
+            names.shrink_to_fit();
+        }
+        snapshot.names = names;
+        snapshot.times = delta.times;
+        merge_tail(nodes, delta.nodes);
+        if nodes.capacity().saturating_sub(nodes.len()) > 262144 {
+            nodes.shrink_to(new_len + 16384);
+        }
         Ok(())
     }
     fn live_record(state: &LiveVolume, number: u64) -> Option<Parsed> {
@@ -1820,20 +2179,21 @@ mod win {
         let start = snapshot
             .nodes
             .partition_point(|n| (n.frn & FRN_MASK) < (number & FRN_MASK));
-        let nodes: Vec<&Node> = snapshot.nodes[start..]
+        let node = snapshot
+            .nodes
+            .get(start)
+            .filter(|n| (n.frn & FRN_MASK) == (number & FRN_MASK))?;
+        let nodes = snapshot.nodes[start..]
             .iter()
-            .take_while(|n| (n.frn & FRN_MASK) == (number & FRN_MASK))
-            .collect();
-        let node = *nodes.first()?;
+            .take_while(|n| (n.frn & FRN_MASK) == (number & FRN_MASK));
         Some(Parsed {
             frn: node.frn,
             is_dir: node.flags & NODE_DIRECTORY != 0,
             is_reparse: node.flags & NODE_REPARSE != 0,
             size: (node.size != MISSING_SIZE).then_some(node.size),
-            created: (node.created != MISSING_TIME).then_some(node.created),
-            modified: (node.modified != MISSING_TIME).then_some(node.modified),
+            created: snapshot.times.optional(node.created),
+            modified: snapshot.times.optional(node.modified),
             names: nodes
-                .into_iter()
                 .map(|n| FileName {
                     parent: n.parent,
                     namespace: 1,
@@ -1843,27 +2203,43 @@ mod win {
             ..Parsed::default()
         })
     }
+    fn visible_names(p: &Parsed) -> Vec<(u64, &str)> {
+        let mut names: Vec<_> = p
+            .names
+            .iter()
+            .filter(|n| n.namespace != 2)
+            .map(|n| (n.parent, n.name.as_str()))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+    // A reused MFT slot is a deletion and a separate creation. A new
+    // directory cannot inherit the previous occupant's descendants.
+    fn deferred_sides(old: Option<&Parsed>, new: Option<&Parsed>) -> (bool, bool) {
+        if let (Some(a), Some(b)) = (old, new)
+            && a.frn == b.frn
+            && a.is_dir
+            && b.is_dir
+        {
+            let relink = a.is_reparse != b.is_reparse || visible_names(a) != visible_names(b);
+            return (relink, relink);
+        }
+        (
+            old.is_some_and(|p| p.is_dir),
+            new.is_some_and(|p| p.is_dir && p.is_reparse),
+        )
+    }
     fn same_visible_record(a: Option<&Parsed>, b: Option<&Parsed>) -> bool {
         match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                let names = |p: &Parsed| {
-                    let mut n: Vec<_> = p
-                        .names
-                        .iter()
-                        .filter(|n| n.namespace != 2)
-                        .map(|n| (n.parent, n.name.clone()))
-                        .collect();
-                    n.sort_unstable();
-                    n
-                };
                 a.frn == b.frn
                     && a.is_dir == b.is_dir
                     && a.is_reparse == b.is_reparse
                     && a.size == b.size
                     && a.created == b.created
                     && a.modified == b.modified
-                    && names(a) == names(b)
+                    && visible_names(a) == visible_names(b)
             }
             _ => false,
         }
@@ -2064,8 +2440,92 @@ mod win {
     }
 
     #[cfg(test)]
+    mod checkpoint_profile {
+        include!("ntfs_profile.rs");
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn a_reused_slot_does_not_turn_a_new_directory_into_a_move() {
+            let item = |seq: u64, name: &str, is_dir| Parsed {
+                frn: (seq << 48) | 42,
+                is_dir,
+                names: vec![FileName {
+                    parent: 5,
+                    namespace: 1,
+                    name: name.into(),
+                }],
+                ..Parsed::default()
+            };
+            let file = item(1, "old.txt", false);
+            let old = item(1, "old", true);
+            let moved = item(1, "moved", true);
+            let fresh = item(2, "fresh", true);
+            assert_eq!(deferred_sides(Some(&file), Some(&fresh)), (false, false));
+            assert_eq!(deferred_sides(Some(&old), Some(&fresh)), (true, false));
+            assert_eq!(deferred_sides(Some(&old), Some(&moved)), (true, true));
+            assert_eq!(deferred_sides(Some(&old), Some(&old)), (false, false));
+            assert_eq!(deferred_sides(None, Some(&fresh)), (false, false));
+            assert_eq!(deferred_sides(Some(&old), None), (true, false));
+        }
+
+        #[test]
+        fn reused_slot_becoming_an_extension_removes_old_name_and_merges_base_once() {
+            let seq = 1_u64 << 48;
+            let file = |id, name: &str| Parsed {
+                frn: seq | id,
+                names: vec![FileName {
+                    parent: seq | 5,
+                    namespace: 1,
+                    name: name.into(),
+                }],
+                ..Parsed::default()
+            };
+            for slots in [[27, 42], [42, 27]] {
+                let mut snapshot = Snapshot::default();
+                snapshot.add(&file(27, "old-base")).unwrap();
+                snapshot.add(&file(42, "deleted-file")).unwrap();
+                let mut updates = HashMap::new();
+                for slot in slots {
+                    stage_record(&mut updates, slot, Some(file(27, "new-name")));
+                }
+                assert!(updates[&42].is_none());
+                merge_records(&mut snapshot, &updates).unwrap();
+                assert_eq!(snapshot.nodes.len(), 1);
+                assert_eq!(snapshot.nodes[0].frn, seq | 27);
+                assert_eq!(snapshot.name(&snapshot.nodes[0]), "new-name");
+            }
+        }
+
+        #[test]
+        fn pending_directory_move_does_not_block_unrelated_saves() {
+            let mut index = ResidentIndex::new(vec![r"C:\".into()], vec![], None);
+            let change = |path: &str| crate::resident_delta::Change {
+                path: path.into(),
+                entry: None,
+            };
+            index.collect_changes(
+                vec![change(r"C:\old"), change(r"C:\new"), change(r"C:\old\file")],
+                vec![r"C:\old".into(), r"C:\new".into()],
+            );
+            assert!(index.needs_checkpoint());
+            assert!(!index.delta_dirty());
+            index.collect_changes(
+                vec![change(r"C:\NEW\folder\file"), change(r"C:\newer\file")],
+                Vec::new(),
+            );
+            assert!(index.can_publish_delta() && index.delta_dirty());
+            let delta = index.delta(15, 16, 17);
+            assert_eq!(delta.changes.len(), 1);
+            assert_eq!(delta.changes[0].path, r"C:\newer\file");
+            index.delta_published();
+            assert!(index.needs_checkpoint());
+            index.rebuild();
+            assert!(!index.can_publish_delta());
+        }
+
         #[test]
         fn resident_overlay_resolves_parent_moves_and_ignores_duplicate_metadata() {
             let seq = 1_u64 << 48;
@@ -2286,6 +2746,89 @@ pub fn run(
 
 // Bounded binary sidecar. GUI processes never read it; only the short-lived
 // helper loads records needed to reconstruct directory moves and hard links.
+// Keep two short, initialized wire buffers in circulation. The reader can
+// fill the next block while the consumer packs timestamps in record order.
+// No full-size 48-byte copy is needed, and exception IDs stay deterministic.
+fn read_nodes(
+    input: &mut (impl std::io::Read + Send),
+    n: usize,
+) -> Result<(Vec<Node>, Times), String> {
+    const BLOCK: usize = 16_384;
+    let mut nodes = Vec::with_capacity(n + n.min(BLOCK));
+    let mut times = Times::default();
+    let mut last = 0;
+    let mut append = |chunk: &mut [DiskNode]| -> Result<(), String> {
+        for d in chunk {
+            #[cfg(target_endian = "big")]
+            d.swap_bytes();
+            let slot = d.frn & FRN_MASK;
+            if slot < last {
+                return Err("NTFS 레코드 순서 오류".into());
+            }
+            last = slot;
+            nodes.push(Node {
+                frn: d.frn,
+                parent: d.parent,
+                size: d.size,
+                name: d.name,
+                name_len: d.name_len,
+                flags: d.flags,
+                created: times.encode(d.created),
+                modified: times.encode(d.modified),
+            });
+        }
+        Ok(())
+    };
+    fn fill(input: &mut impl std::io::Read, block: &mut [DiskNode]) -> Result<(), String> {
+        // repr(C) with padding-free integer fields. Partial reads are never decoded.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                block.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of_val(block),
+            )
+        };
+        input.read_exact(bytes).map_err(|e| e.to_string())
+    }
+    if n <= BLOCK * 2 {
+        let mut block = vec![DiskNode::default(); n.min(BLOCK)];
+        for start in (0..n).step_by(BLOCK) {
+            let next = &mut block[..(n - start).min(BLOCK)];
+            fill(input, next)?;
+            append(next)?;
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<(), String> {
+            let (recycle, empty) = std::sync::mpsc::channel();
+            let (send, filled) = std::sync::mpsc::channel();
+            let reader = std::thread::Builder::new()
+                .name("ntfs-snapshot-reader".into())
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    for start in (0..n).step_by(BLOCK) {
+                        let mut block: Vec<DiskNode> = if start < BLOCK * 2 {
+                            vec![DiskNode::default(); BLOCK]
+                        } else if let Ok(b) = empty.recv() {
+                            b
+                        } else {
+                            break; // The consumer rejected an earlier block.
+                        };
+                        block.truncate((n - start).min(BLOCK));
+                        fill(input, &mut block)?;
+                        if send.send(block).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+            for mut block in filled {
+                append(&mut block)?;
+                let _ = recycle.send(block);
+            }
+            reader.join().map_err(|_| "NTFS 레코드 읽기 실패")?
+        })?;
+    }
+    Ok((nodes, times))
+}
 fn load_snapshots(path: &Path) -> Result<Vec<Snapshot>, String> {
     use std::io::{BufReader, Read};
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -2293,7 +2836,8 @@ fn load_snapshots(path: &Path) -> Result<Vec<Snapshot>, String> {
     if remaining > 1024 * 1024 * 1024 {
         return Err("NTFS 상태 파일이 너무 큽니다.".into());
     }
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    // Keep the buffer smaller than the wire blocks so read_exact can bypass it.
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     fn read<const N: usize>(r: &mut impl Read, left: &mut u64) -> Result<[u8; N], String> {
         if *left < N as u64 {
             return Err("잘린 NTFS 상태 파일".into());
@@ -2325,15 +2869,8 @@ fn load_snapshots(path: &Path) -> Result<Vec<Snapshot>, String> {
         if n > 10_000_000 || bytes > 512 * 1024 * 1024 || n as u64 * 48 + bytes as u64 > remaining {
             return Err("NTFS 상태 파일 크기 오류".into());
         }
-        let mut nodes = vec![Node::default(); n];
-        // repr(C) and the size assertion above exclude padding. Every bit
-        // pattern is a valid integer, including after a partial file read.
-        let records =
-            unsafe { std::slice::from_raw_parts_mut(nodes.as_mut_ptr().cast::<u8>(), n * 48) };
-        reader.read_exact(records).map_err(|e| e.to_string())?;
-        remaining -= records.len() as u64;
-        #[cfg(target_endian = "big")]
-        nodes.iter_mut().for_each(Node::swap_bytes);
+        let (nodes, times) = read_nodes(&mut reader, n)?;
+        remaining -= n as u64 * 48;
         let mut names = vec![0; bytes];
         reader.read_exact(&mut names).map_err(|e| e.to_string())?;
         remaining -= bytes as u64;
@@ -2370,6 +2907,7 @@ fn load_snapshots(path: &Path) -> Result<Vec<Snapshot>, String> {
             nodes.iter().try_for_each(check)?;
         }
         snapshots.push(Snapshot {
+            times,
             drive,
             serial,
             journal_id,
@@ -2413,24 +2951,24 @@ fn save_snapshot_refs<'a>(
             w.write_all(&s.skipped.to_le_bytes())?;
             w.write_all(&(s.nodes.len() as u32).to_le_bytes())?;
             w.write_all(&(s.names.len() as u32).to_le_bytes())?;
-            for block in s.nodes.chunks(16_384) {
+            let mut encoded = Vec::with_capacity(s.nodes.len().min(16384));
+            for block in s.nodes.chunks(16384) {
+                encoded.clear();
+                encoded.extend(block.iter().map(|n| DiskNode {
+                    frn: n.frn,
+                    parent: n.parent,
+                    name: n.name,
+                    name_len: n.name_len,
+                    flags: n.flags,
+                    size: n.size,
+                    created: s.times.decode(n.created),
+                    modified: s.times.decode(n.modified),
+                }));
                 #[cfg(target_endian = "big")]
-                let encoded: Vec<Node> = block
-                    .iter()
-                    .copied()
-                    .map(|mut n| {
-                        n.swap_bytes();
-                        n
-                    })
-                    .collect();
-                #[cfg(target_endian = "big")]
-                let block = encoded.as_slice();
-                // Node contains only initialized integers and no padding.
+                encoded.iter_mut().for_each(DiskNode::swap_bytes);
+                // QFMFT003 uses complete, padding-free 48-byte wire records.
                 let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        block.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(block),
-                    )
+                    std::slice::from_raw_parts(encoded.as_ptr().cast::<u8>(), encoded.len() * 48)
                 };
                 w.write_all(bytes)?;
             }
@@ -2486,7 +3024,12 @@ mod tests {
         let snapshots = load_snapshots(&source).unwrap();
         let node = snapshots[0].nodes[0];
         assert_eq!(
-            (node.parent, node.size, node.created, node.modified),
+            (
+                node.parent,
+                node.size,
+                snapshots[0].times.decode(node.created),
+                snapshots[0].times.decode(node.modified)
+            ),
             (91, 12_345_678_901, -812_345, 1_723_456_789)
         );
         assert_eq!(snapshots[0].name(&node), "가.pdf");

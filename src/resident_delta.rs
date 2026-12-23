@@ -34,8 +34,21 @@ pub fn read(path: &Path) -> Result<Delta, String> {
     Ok(delta)
 }
 pub fn apply(index: &Index, delta: &Delta) -> Result<Index, String> {
+    let mut changed = index.clone();
+    apply_changes(&mut changed, &delta.changes)?;
+    changed.built_at = delta.updated as i64;
+    Ok(changed)
+}
+
+// Resolve against the unmodified folder table first. Inserting a folder
+// invalidates its lookup, so rebuilding it per newly created parent is quadratic.
+pub(crate) fn apply_changes(index: &mut Index, changes: &[Change]) -> Result<(), String> {
     let mut updates = HashMap::<u32, HashMap<String, Option<Entry>>>::new();
-    for change in &delta.changes {
+    let mut new_ids = HashMap::new();
+    let mut parents = Vec::new();
+    let roots = crate::exclusions::FolderExclusions::from_strings(&index.roots);
+    let excluded = crate::exclusions::FolderExclusions::from_strings(&index.excluded_folders);
+    for change in changes {
         let path = Path::new(&change.path);
         let parent = path.parent().ok_or("변경 항목 상위 경로 오류")?;
         let name = path
@@ -45,11 +58,26 @@ pub fn apply(index: &Index, delta: &Delta) -> Result<Index, String> {
         if name.contains(['\\', '/', '\0']) || name.is_empty() || !path.is_absolute() {
             return Err("변경 항목 경로 오류".into());
         }
-        let Some(parent) = index.folders.find_path(&parent.to_string_lossy()) else {
-            if change.entry.is_none() {
-                continue;
+        let parent = match index.folders.find_path(&parent.to_string_lossy()) {
+            Some(id) => id,
+            None if change.entry.is_none() => continue,
+            None => {
+                if !roots.matches(parent)
+                    || excluded.matches(path)
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err("변경 항목이 검색 범위를 벗어났습니다.".into());
+                }
+                *new_ids
+                    .entry(crate::exclusions::path_key(parent))
+                    .or_insert_with(|| {
+                        let id = (index.folders.len() + parents.len()) as u32;
+                        parents.push(parent.to_string_lossy().into_owned());
+                        id
+                    })
             }
-            return Err("폴더 구조가 달라 새 기준 목록이 필요합니다.".into());
         };
         let entry = match &change.entry {
             Some(entry) => {
@@ -67,10 +95,12 @@ pub fn apply(index: &Index, delta: &Delta) -> Result<Index, String> {
             .or_default()
             .insert(name.to_lowercase(), entry);
     }
-    let mut changed = index.clone();
-    changed
+    for path in parents {
+        index.folders.push(path);
+    }
+    index
         .entries
-        .retain_in_folders(changed.folders.len(), &updates, |entry, names| {
+        .retain_in_folders(index.folders.len(), &updates, |entry, names| {
             !names.contains_key(&entry.name.to_lowercase())
         });
     for entry in updates
@@ -78,14 +108,58 @@ pub fn apply(index: &Index, delta: &Delta) -> Result<Index, String> {
         .flat_map(HashMap::into_values)
         .flatten()
     {
-        changed.entries.push(entry);
+        index.entries.push(entry);
     }
-    changed.built_at = delta.updated as i64;
-    Ok(changed)
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_nested_parents_are_shared_across_replays_and_scoped_to_roots() {
+        let mut index = Index::default();
+        index.roots.push(r"C:\work".into());
+        index.excluded_folders.push(r"C:\work\private".into());
+        index.folders.push(index.roots[0].clone());
+        index.share();
+        let save = |path: &str| Change {
+            path: path.to_string(),
+            entry: Some(Entry {
+                name: Path::new(path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                parent: 0,
+                size: Some(5),
+                created: None,
+                modified: None,
+                is_dir: false,
+            }),
+        };
+        let mut delta = Delta {
+            changes: vec![
+                save(r"C:\work\새 폴더\하위\a.txt"),
+                save(r"c:\WORK\새 폴더\하위\b.txt"),
+            ],
+            ..Delta::default()
+        };
+        let first = apply(&index, &delta).unwrap();
+        let repeated = apply(&first, &delta).unwrap();
+        assert_eq!(index.folders.len(), 1);
+        assert_eq!(repeated.folders.len(), 2);
+        assert_eq!(repeated.len(), 2);
+        assert_eq!(repeated.entry(0).parent, repeated.entry(1).parent);
+        delta.changes[0].entry = None;
+        let deleted = apply(&repeated, &delta).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted.full_path(0), r"C:\work\새 폴더\하위\b.txt");
+        for outside in [r"C:\work2\bad", r"C:\work\..\bad", r"C:\work\private\bad"] {
+            delta.changes = vec![save(outside)];
+            assert!(apply(&index, &delta).is_err());
+        }
+    }
     #[test]
     fn cumulative_patches_are_idempotent_and_preserve_previous_snapshot() {
         let mut index = Index::default();

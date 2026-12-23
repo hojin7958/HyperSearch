@@ -196,7 +196,26 @@ fn load_compact(
         .collect();
     folders.names = input.buffer(folder_bytes)?;
     let mut entries = EntryStore::default();
-    entries.records = input.words::<7>(count)?.into_iter().map(Record).collect();
+    // Decode the old seven-word wire records in bounded blocks. Keeping the
+    // full wire table alongside the compact table adds ~75 MiB at 2.8M rows.
+    entries.records.try_reserve_exact(count).map_err(err)?;
+    const RECORDS_PER_BLOCK: usize = 32 * 1024;
+    let mut block = vec![[0u32; 7]; RECORDS_PER_BLOCK.min(count)];
+    while entries.records.len() < count {
+        let len = (count - entries.records.len()).min(block.len());
+        let words = &mut block[..len];
+        // u32 arrays have no padding, and any initialized bytes form valid words.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), std::mem::size_of_val(words))
+        };
+        input.read_buffer(bytes)?;
+        entries.records.extend(
+            words
+                .iter()
+                .map(|row| Record::from_disk(row.map(u32::from_le))),
+        );
+    }
+    drop(block);
     entries.names = input.buffer(name_bytes)?;
     entries
         .wide_times
@@ -290,12 +309,16 @@ pub fn save(path: &Path, index: &Index) -> Result<(), String> {
             }
         }
         output.write_all(&folders.names).map_err(err)?;
-        if cfg!(target_endian = "little") {
-            // Record is transparent over [u32; 7].
-            unsafe { write_table(&mut output, &entries.records)? };
-        } else {
-            for record in &entries.records {
-                for value in record.0 {
+        // Keep the 0.5.0 wire format while bounding scratch space to 448 KiB.
+        let mut block = Vec::with_capacity(16384);
+        for rows in entries.records.chunks(16384) {
+            block.clear();
+            block.extend(rows.iter().map(Record::disk));
+            if cfg!(target_endian = "little") {
+                // SAFETY: every element is an initialized array of 7 u32s.
+                unsafe { write_table(&mut output, &block)? };
+            } else {
+                for value in block.as_flattened() {
                     output.write_all(&value.to_le_bytes()).map_err(err)?;
                 }
             }
@@ -421,7 +444,7 @@ fn validate_entries(entries: &EntryStore, folder_count: usize) -> Result<(), Str
     let invalid = invalid_record;
     // Mark each validated name prefix. Records can reuse a name many times;
     // a bit lookup checks its exact boundary without decoding its text again.
-    let mut name_starts = vec![0u64; entries.names.len().div_ceil(64)];
+    let mut name_starts = vec![[0u64; 2]; entries.names.len().div_ceil(64)];
     // Row offsets are untrusted hints. Pick word-aligned ones to divide the
     // bitmap without overlap. Each slice must parse exactly from its first
     // byte through its end, proving every split is a real filename boundary.
@@ -477,9 +500,8 @@ fn validate_entries(entries: &EntryStore, folder_count: usize) -> Result<(), Str
         let r = record.0;
         let start = r[0] as usize;
         if start >= entries.names.len()
-            || name_starts[start / 64] & (1 << (start % 64)) == 0
-            || r[1] as usize >= folder_count
-            || r[6] & !3 != 0
+            || name_starts[start / 64][0] & (1 << (start % 64)) == 0
+            || record.parent() as usize >= folder_count
         {
             return false;
         }
@@ -495,17 +517,48 @@ fn validate_entries(entries: &EntryStore, folder_count: usize) -> Result<(), Str
         }
         true
     };
-    let valid = if entries.len() >= 65_536 {
-        entries
+    if entries.len() >= 65_536 {
+        // Keep the optional filename-only accelerator under 2 MiB, even on
+        // volumes where almost every filename is Korean. Validation always
+        // checks the real prefix bit independently of the Hangul hint.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const LIMIT: usize = 2 * 1024 * 1024 / size_of::<u32>();
+        const CHUNK: usize = 32768;
+        let count = AtomicUsize::new(0);
+        let build = entries.korean_rows.get().is_none();
+        let parts = entries
             .records
-            .par_iter()
+            .par_chunks(CHUNK)
             .enumerate()
-            .with_min_len(32 * 1024)
-            .all(valid_row)
-    } else {
-        entries.records.iter().enumerate().all(valid_row)
-    };
-    if !valid {
+            .map(|(n, chunk)| {
+                let mut found = Vec::new();
+                let mut collecting = build && count.load(Ordering::Relaxed) < LIMIT;
+                for (j, r) in chunk.iter().enumerate() {
+                    let row = n * CHUNK + j;
+                    if !valid_row((row, r)) {
+                        return Err(invalid());
+                    }
+                    let start = r.0[0] as usize;
+                    if collecting && name_starts[start / 64][1] & (1u64 << (start % 64)) != 0 {
+                        if count.fetch_add(1, Ordering::Relaxed) < LIMIT {
+                            found.push(row as u32)
+                        } else {
+                            collecting = false;
+                        }
+                    }
+                }
+                Ok(found)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let length = count.into_inner();
+        if build && length < LIMIT {
+            let mut rows = Vec::with_capacity(length);
+            for part in parts {
+                rows.extend_from_slice(&part);
+            }
+            let _ = entries.korean_rows.set(rows.into_boxed_slice());
+        }
+    } else if !entries.records.iter().enumerate().all(valid_row) {
         return Err(invalid());
     }
     // Reuse the validated partitions on the first search of this snapshot.
@@ -515,7 +568,7 @@ fn validate_entries(entries: &EntryStore, folder_count: usize) -> Result<(), Str
 }
 
 fn validate_name_block(
-    (start, bytes, starts): (usize, &[u8], &mut [u64]),
+    (start, bytes, starts): (usize, &[u8], &mut [[u64; 2]]),
 ) -> Result<(Vec<usize>, bool), String> {
     let mut ends = Vec::new();
     let mut pos = 0;
@@ -531,14 +584,17 @@ fn validate_name_block(
             return Err(invalid_record());
         }
         let name = &tail[4..4 + length];
-        std::str::from_utf8(name).map_err(|_| invalid_record())?;
+        let text = std::str::from_utf8(name).map_err(|_| invalid_record())?;
+        if !text.is_ascii() && crate::engine::query::korean(text) {
+            starts[pos / 64][1] |= 1u64 << (pos % 64);
+        }
         if let Some(first) = memchr::memchr3(0, b'/', b'\\', name) {
             if name[first] == 0 || memchr::memchr(0, &name[first + 1..]).is_some() {
                 return Err(invalid_record());
             }
             has_separator = true;
         }
-        starts[pos / 64] |= 1u64 << (pos % 64);
+        starts[pos / 64][0] |= 1u64 << (pos % 64);
         pos += 4 + length;
         if pos - block_start >= NAME_BLOCK_BYTES || pos == bytes.len() {
             ends.push(start + pos);
@@ -639,7 +695,6 @@ impl Input {
         self.remaining -= length as u64;
         Ok(values)
     }
-    #[cfg(not(windows))]
     fn read_buffer(&mut self, bytes: &mut [u8]) -> Result<(), String> {
         if bytes.len() as u64 > self.remaining {
             return Err("인덱스 파일이 불완전합니다".into());
@@ -747,6 +802,87 @@ fn err(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_rows_reject_invalid_wire_flags_and_parents() {
+        assert_eq!(std::mem::size_of::<Record>(), 24);
+        for flags in 0..=3 {
+            let wire = [1, 1473, 32, 99, 0, u32::MAX, flags];
+            assert_eq!(Record::from_disk(wire).disk(), wire);
+        }
+        for (parent, flags) in [(0, 4), (0, u32::MAX), (1 << 30, 1), (u32::MAX, 0)] {
+            let mut index = fixture();
+            index.entries.records[0] = Record::from_disk([0, parent, 0, 0, 0, 0, flags]);
+            assert!(validate(&index).is_err());
+        }
+    }
+    #[test]
+    fn dense_korean_index_falls_back_without_truncating_matches() {
+        use crate::engine::{SearchEngine, SearchOptions};
+        let mut index = fixture();
+        let count = 2 * 1024 * 1024 / size_of::<u32>() + 1;
+        index.entries.wide_times.clear();
+        index.entries.records = vec![Record::from_disk([0, 0, 0, 0, 0, 0, 0]); count];
+        validate(&index).unwrap();
+        assert!(index.entries.korean_rows.get().is_none());
+        let engine = SearchEngine::new(std::sync::Arc::new(index));
+        let r = engine.search("한글", &SearchOptions::default()).unwrap();
+        assert_eq!(r.scanned_rows, count);
+        assert_eq!(r.rows.len(), count);
+        assert!(r.rows.iter().copied().eq((0..count as u32).rev()));
+    }
+    #[test]
+    fn korean_candidates_follow_patched_and_moved_rows() {
+        use crate::engine::{SearchEngine, SearchOptions};
+        use std::sync::Arc;
+        let mut index = fixture();
+        index.entries = (0..100_050)
+            .map(|id| Entry {
+                name: match id {
+                    43 => "discard",
+                    100_049 => "보고서 2026.txt",
+                    0 => "report kelvin",
+                    53 => "report Kelvin",
+                    23 => "report only",
+                    _ => "other",
+                }
+                .to_owned(),
+                parent: 0,
+                size: Some(1),
+                created: None,
+                modified: None,
+                is_dir: false,
+            })
+            .collect();
+        validate(&index).unwrap();
+        assert_eq!(index.entries.korean_rows.get().unwrap().as_ref(), [100_049]);
+        index.share();
+        index.entries.retain(|e| e.name != "discard");
+        index.entries.push(Entry {
+            name: "보고서 2027.txt".into(),
+            parent: 0,
+            size: Some(2),
+            created: None,
+            modified: None,
+            is_dir: false,
+        });
+        let search = SearchEngine::new(Arc::new(index));
+        let opts = SearchOptions::default();
+        for (q, count) in [
+            ("ㅂㄱㅅ", 2),
+            ("보고서 2026", 1),
+            ("ㅂㄱㅅ 2027", 1),
+            ("보고서", 2),
+            ("kelvin report", 2),
+            ("report kelvin", 2),
+            ("report only", 1),
+        ] {
+            let r = search.search(q, &opts).unwrap();
+            assert_eq!(r.rows.len(), count, "{q}");
+            if q == "ㅂㄱㅅ" {
+                assert_eq!(r.scanned_rows, 2);
+            }
+        }
+    }
     fn fixture() -> Index {
         Index {
             roots: vec!["C:\\자료".into()],

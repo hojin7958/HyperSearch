@@ -4,7 +4,7 @@ use regex::{Regex, RegexBuilder};
 use std::ops::Range;
 
 #[derive(Default)]
-pub struct Highlighter(Option<Regex>);
+pub struct Highlighter(Vec<Regex>);
 impl Highlighter {
     pub fn cell_spans(
         &self,
@@ -17,7 +17,7 @@ impl Highlighter {
         if column == 0 { name } else { parent }
     }
     pub fn row_spans(&self, name: &str, parent: &str, match_path: bool) -> [Vec<Range<usize>>; 2] {
-        if self.0.is_none() {
+        if self.0.is_empty() {
             return Default::default();
         }
         if !match_path {
@@ -40,44 +40,60 @@ impl Highlighter {
         [name_spans, parent_spans]
     }
     pub fn new(query: &str, mode: SearchMode, case_sensitive: bool) -> Self {
-        let expression = match mode {
-            SearchMode::Regex => query.to_owned(),
-            SearchMode::Plain => regex::escape(query),
-            SearchMode::Wildcard => query
-                .split(['*', '?'])
-                .filter(|s| !s.is_empty())
-                .map(regex::escape)
-                .collect::<Vec<_>>()
-                .join("|"),
+        let patterns = match crate::engine::query::expression(query, mode, case_sensitive) {
+            Ok(Some(expr)) => expr.highlights.clone(),
+            Ok(None) => vec![match mode {
+                SearchMode::Regex => query.to_owned(),
+                SearchMode::Plain => regex::escape(query),
+                SearchMode::Wildcard => query
+                    .split(['*', '?'])
+                    .filter(|s| !s.is_empty())
+                    .map(regex::escape)
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            }],
+            Err(_) => return Self::default(),
         };
+        let limit = 8 * 1024 * 1024 / patterns.len().max(1);
         Self(
-            (!expression.is_empty())
-                .then(|| {
-                    RegexBuilder::new(&expression)
+            patterns
+                .iter()
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| {
+                    RegexBuilder::new(s)
                         .case_insensitive(!case_sensitive)
-                        .size_limit(8 * 1024 * 1024)
+                        .size_limit(limit)
                         .build()
                         .ok()
                 })
-                .flatten(),
+                .collect(),
         )
     }
     pub fn spans(&self, text: &str) -> Vec<Range<usize>> {
-        let Some(regex) = &self.0 else {
-            return Vec::new();
-        };
-        let mut previous_byte = 0;
-        let mut previous_utf16 = 0;
-        regex
-            .find_iter(text)
-            .filter(|m| !m.is_empty())
-            .map(|m| {
+        // Find terms independently so one match cannot hide the overlapping
+        // end of another. Keep adjacent regex matches as separate spans.
+        let mut spans = Vec::new();
+        for regex in &self.0 {
+            let mut previous_byte = 0;
+            let mut previous_utf16 = 0;
+            for m in regex.find_iter(text).filter(|m| !m.is_empty()) {
                 let start = previous_utf16 + text[previous_byte..m.start()].encode_utf16().count();
                 previous_byte = m.end();
                 previous_utf16 = start + m.as_str().encode_utf16().count();
-                start..previous_utf16
-            })
-            .collect()
+                spans.push(start..previous_utf16);
+            }
+        }
+        if self.0.len() > 1 {
+            spans.sort_unstable_by_key(|s| s.start);
+            spans.dedup_by(|b, a| {
+                if b.start >= a.end {
+                    return false;
+                }
+                a.end = a.end.max(b.end);
+                true
+            });
+        }
+        spans
     }
 }
 

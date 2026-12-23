@@ -64,7 +64,9 @@ fn installed_service_publishes_creations_renames_and_deletes_without_rescan() {
     std::fs::write(&old_path, b"owned service QA fixture").unwrap();
     let started = Instant::now();
     let mut view = None;
-    wait_for(&mut view, resident::request(false).unwrap(), |index| {
+    // Do not request a refresh: that would force an early checkpoint and
+    // hide precisely the delay we need to detect for a newly created folder.
+    wait_for(&mut view, 0, |index| {
         index.entries.iter().any(|entry| entry.name == file_name)
     });
     let creation_ms = started.elapsed().as_millis();

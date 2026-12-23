@@ -19,6 +19,12 @@ use windows_sys::Win32::{
     UI::Shell::*,
 };
 
+#[path = "service_update.rs"]
+mod service_update;
+pub use service_update::{
+    SYNC_ARG, UPGRADE_ARG, installed_version, needs_upgrade, sync_installed, upgrade_registered,
+};
+
 pub const SERVICE_ARG: &str = "--index-service";
 pub const INSTALL_ARG: &str = "--install-index-service";
 pub const REMOVE_ARG: &str = "--remove-index-service";
@@ -176,6 +182,16 @@ struct Request {
     foreground: bool,
 }
 
+fn acknowledge(dir: &Path, previous: &mut Manifest, request_id: u128) -> Result<(), String> {
+    if previous.request_id == request_id {
+        return Ok(());
+    }
+    let mut next = previous.clone();
+    next.request_id = request_id;
+    write_json(&dir.join("current.json"), &next)?;
+    *previous = next;
+    Ok(())
+}
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -306,10 +322,23 @@ pub fn install_elevated(remove: bool) -> Result<(), String> {
         quote(&sid),
         quote(&settings.to_string_lossy())
     );
+    launch_elevated(&exe, &params, "백그라운드 인덱서 등록")
+}
+fn elevation_error(action: &str, code: u32) -> String {
+    if code == ERROR_CANCELLED {
+        "관리자 승인이 취소되었습니다.".into()
+    } else {
+        format!(
+            "{action} · {}",
+            std::io::Error::from_raw_os_error(code as i32)
+        )
+    }
+}
+fn launch_elevated(exe: &Path, params: &str, action: &str) -> Result<(), String> {
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         let file = wide(&exe.to_string_lossy());
-        let args = wide(&params);
+        let args = wide(params);
         let verb = wide("runas");
         info.cbSize = std::mem::size_of_val(&info) as u32;
         info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -318,14 +347,15 @@ pub fn install_elevated(remove: bool) -> Result<(), String> {
         info.lpVerb = verb.as_ptr();
         info.nShow = 0;
         if ShellExecuteExW(&mut info) == 0 {
-            return Err(error("백그라운드 인덱서 등록"));
+            let code = GetLastError();
+            return Err(elevation_error(action, code));
         }
         WaitForSingleObject(info.hProcess, INFINITE);
         let mut code = 1;
         GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess);
         if code != 0 {
-            return Err("백그라운드 인덱서 등록이 완료되지 않았습니다.".into());
+            return Err(format!("{action} 작업이 완료되지 않았습니다."));
         }
     }
     Ok(())
@@ -686,12 +716,41 @@ fn run_loop(dir: &Path) -> Result<(), String> {
             && !index.delta_dirty()
             && !index.needs_checkpoint()
             && !needs_first
+            && let Some(previous) = &mut current
         {
-            if let Some(previous) = &mut current {
-                previous.request_id = last_request;
-                write_json(&dir.join("current.json"), previous)?;
+            match acknowledge(dir, previous, last_request) {
+                Ok(()) => requested = false,
+                Err(e) => status.error = Some(e),
             }
-            requested = false;
+        }
+        // A deferred directory move must not stall unrelated files. A partial
+        // publication cannot acknowledge a refresh that still needs that move.
+        if !STOP.load(Ordering::Acquire)
+            && !needs_first
+            && index.caught_up()
+            && index.delta_dirty()
+            && index.can_publish_delta()
+            && let Some(previous) = &mut current
+        {
+            let mut delta = index.delta(previous.content_checkpoint(), unique(), now());
+            delta.request_id = if index.needs_checkpoint() {
+                previous.request_id
+            } else {
+                last_request
+            };
+            match write_json(&dir.join("changes.json"), &delta)
+                .and_then(|_| acknowledge(dir, previous, delta.request_id))
+            {
+                Err(e) => status.error = Some(e),
+                Ok(()) => {
+                    crate::diagnostics::record(
+                        dir,
+                        "delta_published",
+                        serde_json::json!({"revision":delta.revision,"entries":delta.changes.len(),"full_scans":index.full_scans}),
+                    );
+                    index.delta_published();
+                }
+            }
         }
         let viewed: u64 = config
             .settings
@@ -739,11 +798,16 @@ fn run_loop(dir: &Path) -> Result<(), String> {
             } else {
                 index.checkpoint(&next.index_path(dir))
             };
-            match checkpoint {
+            let publication = checkpoint.and_then(|entries| {
+                next.entries = entries;
+                // A generation becomes visible only after both files and the
+                // manifest are durable. Keep serving the last pair on failure.
+                write_json(&dir.join("current.json"), &next)?;
+                Ok(entries)
+            });
+            match publication {
                 Ok(entries) => {
                     public_repair = false;
-                    next.entries = entries;
-                    write_json(&dir.join("current.json"), &next)?;
                     let _ = std::fs::remove_file(dir.join("changes.json"));
                     crate::diagnostics::record(
                         dir,
@@ -753,7 +817,7 @@ fn run_loop(dir: &Path) -> Result<(), String> {
                     // Retain the preceding generation for readers and recovery.
                     let old = current.as_ref().map(|m| m.generation);
                     current = Some(next);
-                    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+                    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                         let name = entry.file_name().to_string_lossy().into_owned();
                         if let Some(number) = name
                             .strip_prefix("snapshot-")
@@ -771,32 +835,22 @@ fn run_loop(dir: &Path) -> Result<(), String> {
                     }
                 }
                 Err(error) => {
+                    // The in-memory merge may already have succeeded. Disallow
+                    // a delta relative to the still-published older snapshot.
+                    public_repair = true;
+                    let unpublished = next.index_path(dir);
+                    for path in [unpublished.with_extension("ntfs.bin"), unpublished] {
+                        let _ = std::fs::remove_file(path);
+                    }
                     status.error = Some(error);
                     retry_publish_at = Instant::now() + Duration::from_secs(30);
                 }
             }
             last_publish = Instant::now();
-        }
-        if !STOP.load(Ordering::Acquire)
-            && index.caught_up()
-            && index.delta_dirty()
-            && !index.needs_checkpoint()
-        {
-            if let Some(previous) = &mut current {
-                let mut delta = index.delta(previous.content_checkpoint(), unique(), now());
-                delta.request_id = last_request;
-                write_json(&dir.join("changes.json"), &delta)?;
-                if previous.request_id != last_request {
-                    previous.request_id = last_request;
-                    write_json(&dir.join("current.json"), previous)?;
-                }
-                crate::diagnostics::record(
-                    dir,
-                    "delta_published",
-                    serde_json::json!({"revision":delta.revision,"entries":delta.changes.len(),"full_scans":index.full_scans}),
-                );
-                index.delta_published();
-            }
+            // A short save can finish between two periodic heartbeats. Do not
+            // leave clients reporting "saving" for the entire idle interval.
+            status.phase = "watching".into();
+            last_heartbeat = 0;
         }
         status.heartbeat = now();
         if status.error.is_some() || now().saturating_sub(last_heartbeat) >= 10 {
@@ -846,6 +900,38 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+    #[test]
+    fn failed_manifest_acknowledgement_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "hyperfinder-ack-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("current.json");
+        let mut previous = Manifest {
+            generation: 9,
+            request_id: 2,
+            ..Default::default()
+        };
+        write_json(&path, &previous).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert!(acknowledge(&dir, &mut previous, 5).is_err());
+        assert_eq!(previous.request_id, 2);
+        assert_eq!(read_json::<Manifest>(&path).unwrap().request_id, 2);
+        drop(locked);
+        acknowledge(&dir, &mut previous, 5).unwrap();
+        let saved: Manifest = read_json(&path).unwrap();
+        assert_eq!((saved.request_id, saved.content_checkpoint()), (5, 9));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn service_paths_and_requests_are_bounded() {

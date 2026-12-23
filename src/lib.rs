@@ -1,4 +1,5 @@
 mod accessibility;
+mod bookmarks;
 pub mod cache;
 pub mod diagnostics;
 mod downloads;
@@ -7,6 +8,7 @@ pub mod exclusions;
 pub mod file_clipboard;
 pub mod highlight;
 pub mod indexer;
+mod live_files;
 pub mod model;
 pub mod native_app;
 pub mod ntfs;

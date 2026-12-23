@@ -1,0 +1,892 @@
+{
+  "baseline": "46bee0dae73998e74b2b4f05ecbe3d0db073da25",
+  "candidate": "0.6.0",
+  "environment": {
+    "os": "Windows x64 10.0.26300",
+    "cpu": "AMD Ryzen 5 5600G",
+    "threads": 12,
+    "cache_rows": 2816242,
+    "folders": 438336,
+    "hangul_rows": 10736,
+    "live_indexer": "0.4.1"
+  },
+  "gui": {
+    "before": {
+      "latency_ms": {
+        "backspace": {
+          "count": 621,
+          "median": 8.56,
+          "p95": 13.382
+        },
+        "burst": {
+          "count": 207,
+          "median": 10.118,
+          "p95": 15.715
+        },
+        "clear": {
+          "count": 207,
+          "median": 10.498,
+          "p95": 15.562
+        },
+        "cold": {
+          "count": 63,
+          "median": 23.425,
+          "p95": 31.579
+        },
+        "direction": {
+          "count": 432,
+          "median": 1.971,
+          "p95": 4.874
+        },
+        "first_burst": {
+          "count": 9,
+          "median": 18.451,
+          "p95": 26.985
+        },
+        "first_return": {
+          "count": 36,
+          "median": 13.452,
+          "p95": 20.099
+        },
+        "typing": {
+          "count": 1449,
+          "median": 10.197,
+          "p95": 15.683
+        },
+        "first_r": {
+          "count": 9,
+          "median": 28.831,
+          "p95": 32.991
+        },
+        "first_s": {
+          "count": 9,
+          "median": 21.674,
+          "p95": 28.756
+        },
+        "startup": {
+          "count": 9,
+          "median": 404.74,
+          "p95": 515.34
+        },
+        "burst_including_first": {
+          "count": 216,
+          "median": 10.249,
+          "p95": 17.213
+        }
+      },
+      "private_mib": {
+        "initial": {
+          "count": 9,
+          "median": 144.367,
+          "p95": 145.043,
+          "max": 145.043
+        },
+        "cycle_1_gui": {
+          "count": 9,
+          "median": 151.328,
+          "p95": 151.996,
+          "max": 151.996
+        },
+        "cycle_12_gui": {
+          "count": 9,
+          "median": 151.652,
+          "p95": 152.359,
+          "max": 152.359
+        },
+        "cycle_24_gui": {
+          "count": 9,
+          "median": 151.672,
+          "p95": 152.375,
+          "max": 152.375
+        },
+        "peak_gui": {
+          "count": 9,
+          "median": 151.812,
+          "p95": 152.887,
+          "max": 152.887
+        },
+        "peak_service": {
+          "count": 9,
+          "median": 705.152,
+          "p95": 1194.152,
+          "max": 1194.152
+        },
+        "peak_combined": {
+          "count": 9,
+          "median": 856.73,
+          "p95": 1345.902,
+          "max": 1345.902
+        }
+      }
+    },
+    "after": {
+      "latency_ms": {
+        "backspace": {
+          "count": 621,
+          "median": 4.668,
+          "p95": 7.529
+        },
+        "burst": {
+          "count": 207,
+          "median": 4.208,
+          "p95": 7.408
+        },
+        "clear": {
+          "count": 207,
+          "median": 6.383,
+          "p95": 9.918
+        },
+        "cold": {
+          "count": 63,
+          "median": 16.524,
+          "p95": 22.395
+        },
+        "direction": {
+          "count": 432,
+          "median": 1.904,
+          "p95": 3.877
+        },
+        "first_burst": {
+          "count": 9,
+          "median": 8.588,
+          "p95": 13.829
+        },
+        "first_return": {
+          "count": 36,
+          "median": 7.865,
+          "p95": 12.657
+        },
+        "typing": {
+          "count": 1449,
+          "median": 5.885,
+          "p95": 10.141
+        },
+        "first_r": {
+          "count": 9,
+          "median": 20.721,
+          "p95": 27.524
+        },
+        "first_s": {
+          "count": 9,
+          "median": 15.049,
+          "p95": 18.488
+        },
+        "startup": {
+          "count": 9,
+          "median": 331.145,
+          "p95": 484.555
+        },
+        "burst_including_first": {
+          "count": 216,
+          "median": 4.394,
+          "p95": 8.513
+        }
+      },
+      "private_mib": {
+        "initial": {
+          "count": 9,
+          "median": 134.531,
+          "p95": 134.578,
+          "max": 134.578
+        },
+        "cycle_1_gui": {
+          "count": 9,
+          "median": 140.664,
+          "p95": 140.977,
+          "max": 140.977
+        },
+        "cycle_12_gui": {
+          "count": 9,
+          "median": 140.996,
+          "p95": 141.305,
+          "max": 141.305
+        },
+        "cycle_24_gui": {
+          "count": 9,
+          "median": 141.016,
+          "p95": 141.324,
+          "max": 141.324
+        },
+        "peak_gui": {
+          "count": 9,
+          "median": 141.117,
+          "p95": 142.375,
+          "max": 142.375
+        },
+        "peak_service": {
+          "count": 9,
+          "median": 705.152,
+          "p95": 897.543,
+          "max": 897.543
+        },
+        "peak_combined": {
+          "count": 9,
+          "median": 846.176,
+          "p95": 1038.758,
+          "max": 1038.758
+        }
+      }
+    }
+  },
+  "sets": [
+    {
+      "before": {
+        "backspace": 12.511,
+        "burst": 14.076,
+        "clear": 14.413,
+        "cold": 28.831,
+        "direction": 4.053,
+        "first_burst": 20.459,
+        "first_return": 20.099,
+        "typing": 14.688,
+        "first_r": 29.873,
+        "first_s": 23.28,
+        "startup": 437.627,
+        "burst_including_first": 16.924
+      },
+      "after": {
+        "backspace": 6.131,
+        "burst": 7.284,
+        "clear": 9.059,
+        "cold": 25.636,
+        "direction": 3.588,
+        "first_burst": 11.205,
+        "first_return": 12.002,
+        "typing": 8.746,
+        "first_r": 27.524,
+        "first_s": 17.63,
+        "startup": 390.562,
+        "burst_including_first": 8.599
+      }
+    },
+    {
+      "before": {
+        "backspace": 14.022,
+        "burst": 15.829,
+        "clear": 15.618,
+        "cold": 32.344,
+        "direction": 5.275,
+        "first_burst": 26.985,
+        "first_return": 21.934,
+        "typing": 17.133,
+        "first_r": 32.991,
+        "first_s": 28.756,
+        "startup": 515.34,
+        "burst_including_first": 18.451
+      },
+      "after": {
+        "backspace": 7.551,
+        "burst": 7.41,
+        "clear": 10.169,
+        "cold": 19.95,
+        "direction": 4.184,
+        "first_burst": 13.009,
+        "first_return": 12.657,
+        "typing": 10.275,
+        "first_r": 20.721,
+        "first_s": 18.211,
+        "startup": 353.198,
+        "burst_including_first": 8.513
+      }
+    },
+    {
+      "before": {
+        "backspace": 12.928,
+        "burst": 14.791,
+        "clear": 15.753,
+        "cold": 28.291,
+        "direction": 4.936,
+        "first_burst": 17.789,
+        "first_return": 14.282,
+        "typing": 15.637,
+        "first_r": 28.291,
+        "first_s": 24.3,
+        "startup": 404.74,
+        "burst_including_first": 17.126
+      },
+      "after": {
+        "backspace": 8.087,
+        "burst": 6.696,
+        "clear": 11.313,
+        "cold": 20.668,
+        "direction": 3.877,
+        "first_burst": 13.829,
+        "first_return": 14.801,
+        "typing": 10.475,
+        "first_r": 20.991,
+        "first_s": 18.488,
+        "startup": 484.555,
+        "burst_including_first": 8.501
+      }
+    }
+  ],
+  "cache_control": {
+    "before": {
+      "latency_ms": {
+        "backspace": {
+          "count": 207,
+          "median": 14.283,
+          "p95": 19.719
+        },
+        "burst": {
+          "count": 69,
+          "median": 20.749,
+          "p95": 27.427
+        },
+        "clear": {
+          "count": 69,
+          "median": 12.085,
+          "p95": 17.76
+        },
+        "cold": {
+          "count": 21,
+          "median": 19.673,
+          "p95": 25.652
+        },
+        "direction": {
+          "count": 144,
+          "median": 4.191,
+          "p95": 7.337
+        },
+        "first_burst": {
+          "count": 3,
+          "median": 21.327,
+          "p95": 30.088
+        },
+        "first_return": {
+          "count": 12,
+          "median": 16.937,
+          "p95": 23.339
+        },
+        "typing": {
+          "count": 483,
+          "median": 15.113,
+          "p95": 20.052
+        },
+        "first_r": {
+          "count": 3,
+          "median": 25.003,
+          "p95": 25.638
+        },
+        "first_s": {
+          "count": 3,
+          "median": 18.186,
+          "p95": 18.922
+        },
+        "startup": {
+          "count": 3,
+          "median": 361.89,
+          "p95": 382.616
+        },
+        "burst_including_first": {
+          "count": 72,
+          "median": 20.775,
+          "p95": 29.808
+        }
+      },
+      "private_mib": {
+        "initial": {
+          "count": 3,
+          "median": 133.867,
+          "p95": 134.438,
+          "max": 134.438
+        },
+        "cycle_1_gui": {
+          "count": 3,
+          "median": 133.977,
+          "p95": 134.492,
+          "max": 134.492
+        },
+        "cycle_12_gui": {
+          "count": 3,
+          "median": 134.336,
+          "p95": 134.859,
+          "max": 134.859
+        },
+        "cycle_24_gui": {
+          "count": 3,
+          "median": 134.395,
+          "p95": 134.91,
+          "max": 134.91
+        },
+        "peak_gui": {
+          "count": 3,
+          "median": 136.199,
+          "p95": 136.512,
+          "max": 136.512
+        },
+        "peak_service": {
+          "count": 3,
+          "median": 704.086,
+          "p95": 704.086,
+          "max": 704.086
+        },
+        "peak_combined": {
+          "count": 3,
+          "median": 840.285,
+          "p95": 840.598,
+          "max": 840.598
+        }
+      }
+    },
+    "after": {
+      "latency_ms": {
+        "backspace": {
+          "count": 207,
+          "median": 4.702,
+          "p95": 9.185
+        },
+        "burst": {
+          "count": 69,
+          "median": 3.909,
+          "p95": 7.923
+        },
+        "clear": {
+          "count": 69,
+          "median": 6.528,
+          "p95": 13.256
+        },
+        "cold": {
+          "count": 21,
+          "median": 15.979,
+          "p95": 18.75
+        },
+        "direction": {
+          "count": 144,
+          "median": 2.087,
+          "p95": 5.212
+        },
+        "first_burst": {
+          "count": 3,
+          "median": 8.086,
+          "p95": 9.498
+        },
+        "first_return": {
+          "count": 12,
+          "median": 6.961,
+          "p95": 13.075
+        },
+        "typing": {
+          "count": 483,
+          "median": 5.912,
+          "p95": 11.392
+        },
+        "first_r": {
+          "count": 3,
+          "median": 17.621,
+          "p95": 21.037
+        },
+        "first_s": {
+          "count": 3,
+          "median": 15.017,
+          "p95": 15.059
+        },
+        "startup": {
+          "count": 3,
+          "median": 317.197,
+          "p95": 343.848
+        },
+        "burst_including_first": {
+          "count": 72,
+          "median": 4.064,
+          "p95": 8.705
+        }
+      },
+      "private_mib": {
+        "initial": {
+          "count": 3,
+          "median": 134.531,
+          "p95": 134.555,
+          "max": 134.555
+        },
+        "cycle_1_gui": {
+          "count": 3,
+          "median": 140.746,
+          "p95": 140.93,
+          "max": 140.93
+        },
+        "cycle_12_gui": {
+          "count": 3,
+          "median": 140.906,
+          "p95": 141.191,
+          "max": 141.191
+        },
+        "cycle_24_gui": {
+          "count": 3,
+          "median": 140.926,
+          "p95": 141.207,
+          "max": 141.207
+        },
+        "peak_gui": {
+          "count": 3,
+          "median": 141.207,
+          "p95": 142.168,
+          "max": 142.168
+        },
+        "peak_service": {
+          "count": 3,
+          "median": 704.086,
+          "p95": 704.086,
+          "max": 704.086
+        },
+        "peak_combined": {
+          "count": 3,
+          "median": 845.293,
+          "p95": 846.254,
+          "max": 846.254
+        }
+      }
+    }
+  },
+  "startup": {
+    "before": {
+      "first_window_ms": {
+        "count": 3,
+        "median": 232.959,
+        "p95": 266.341,
+        "max": 266.341
+      },
+      "first_results_ms": {
+        "count": 3,
+        "median": 314.995,
+        "p95": 355.255,
+        "max": 355.255
+      },
+      "max_wm_null_ms": {
+        "count": 3,
+        "median": 44.595,
+        "p95": 46.772,
+        "max": 46.772
+      },
+      "paint_roundtrip_ms": {
+        "count": 30,
+        "median": 2.066,
+        "p95": 3.875,
+        "max": 3.919
+      }
+    },
+    "after": {
+      "first_window_ms": {
+        "count": 3,
+        "median": 217.017,
+        "p95": 236.575,
+        "max": 236.575
+      },
+      "first_results_ms": {
+        "count": 3,
+        "median": 299.186,
+        "p95": 310.332,
+        "max": 310.332
+      },
+      "max_wm_null_ms": {
+        "count": 3,
+        "median": 29.393,
+        "p95": 33.718,
+        "max": 33.718
+      },
+      "paint_roundtrip_ms": {
+        "count": 30,
+        "median": 1.601,
+        "p95": 3.7,
+        "max": 4.035
+      }
+    }
+  },
+  "service": {
+    "before": {
+      "entries": 4931697,
+      "startup_ms": {
+        "count": 3,
+        "median": 169.662,
+        "p95": 170.707,
+        "max": 170.707
+      },
+      "initial_mib": {
+        "count": 3,
+        "median": 318.684,
+        "p95": 318.703,
+        "max": 318.703
+      },
+      "checkpoint_ms": {
+        "count": 18,
+        "median": 3564.17,
+        "p95": 4139.038,
+        "max": 4139.038
+      },
+      "private_mib": {
+        "count": 18,
+        "median": 585.25,
+        "p95": 586.961,
+        "max": 586.961
+      },
+      "process_peak_mib": {
+        "count": 3,
+        "median": 1154.316,
+        "p95": 1154.66,
+        "max": 1154.66
+      }
+    },
+    "after": {
+      "entries": 4931697,
+      "startup_ms": {
+        "count": 3,
+        "median": 126.106,
+        "p95": 127.348,
+        "max": 127.348
+      },
+      "initial_mib": {
+        "count": 3,
+        "median": 282.355,
+        "p95": 282.375,
+        "max": 282.375
+      },
+      "checkpoint_ms": {
+        "count": 18,
+        "median": 1391.287,
+        "p95": 2208.165,
+        "max": 2208.165
+      },
+      "private_mib": {
+        "count": 18,
+        "median": 283.387,
+        "p95": 284.188,
+        "max": 284.188
+      },
+      "process_peak_mib": {
+        "count": 3,
+        "median": 563.344,
+        "p95": 563.531,
+        "max": 563.531
+      }
+    },
+    "details": [
+      {
+        "name": "after-a",
+        "ms": {
+          "count": 6,
+          "median": 1527.155,
+          "p95": 1604.211,
+          "max": 1604.211
+        },
+        "resident_mib": {
+          "count": 6,
+          "median": 283.096,
+          "p95": 284.188,
+          "max": 284.188
+        }
+      },
+      {
+        "name": "before-a",
+        "ms": {
+          "count": 6,
+          "median": 3518.956,
+          "p95": 4095.304,
+          "max": 4095.304
+        },
+        "resident_mib": {
+          "count": 6,
+          "median": 585.369,
+          "p95": 585.879,
+          "max": 585.879
+        }
+      },
+      {
+        "name": "before-b",
+        "ms": {
+          "count": 6,
+          "median": 3595.78,
+          "p95": 3688.384,
+          "max": 3688.384
+        },
+        "resident_mib": {
+          "count": 6,
+          "median": 585.543,
+          "p95": 586.961,
+          "max": 586.961
+        }
+      },
+      {
+        "name": "after-b",
+        "ms": {
+          "count": 6,
+          "median": 1317.344,
+          "p95": 1399.488,
+          "max": 1399.488
+        },
+        "resident_mib": {
+          "count": 6,
+          "median": 283.389,
+          "p95": 283.453,
+          "max": 283.453
+        }
+      },
+      {
+        "name": "after-c",
+        "ms": {
+          "count": 6,
+          "median": 1329.464,
+          "p95": 2208.165,
+          "max": 2208.165
+        },
+        "resident_mib": {
+          "count": 6,
+          "median": 283.428,
+          "p95": 283.48,
+          "max": 283.48
+        }
+      },
+      {
+        "name": "before-c",
+        "ms": {
+          "count": 6,
+          "median": 3599.712,
+          "p95": 4139.038,
+          "max": 4139.038
+        },
+        "resident_mib": {
+          "count": 6,
+          "median": 584.994,
+          "p95": 585.707,
+          "max": 585.707
+        }
+      }
+    ],
+    "counts": [
+      4912110,
+      4911598,
+      4912110,
+      4911598,
+      4912110,
+      4911598
+    ]
+  },
+  "language": [
+    {
+      "query": "ㅂ",
+      "count": 3945,
+      "search_once_ms": 2.839
+    },
+    {
+      "query": "ㅂㄱㅅ",
+      "count": 27,
+      "search_once_ms": 0.509
+    },
+    {
+      "query": "ㅂㄱㅅ 2026",
+      "count": 1,
+      "search_once_ms": 0.312
+    },
+    {
+      "query": "보고서 2026",
+      "count": 1,
+      "search_once_ms": 0.23
+    },
+    {
+      "query": "2026 보고서",
+      "count": 1,
+      "search_once_ms": 0.005
+    },
+    {
+      "query": "\"월간 보고서\"",
+      "count": 0,
+      "search_once_ms": 0.102
+    },
+    {
+      "query": "보고서 ext:pdf",
+      "count": 3,
+      "search_once_ms": 0.172
+    },
+    {
+      "query": "ext:xlsx,xls,csv",
+      "count": 4641,
+      "search_once_ms": 5.484
+    },
+    {
+      "query": "size:1MB..10MB",
+      "count": 25023,
+      "search_once_ms": 7.585
+    },
+    {
+      "query": "보고서 -임시",
+      "count": 5,
+      "search_once_ms": 0.325
+    },
+    {
+      "query": "test report",
+      "count": 165,
+      "search_once_ms": 4.037
+    },
+    {
+      "query": "report test",
+      "count": 165,
+      "search_once_ms": 0.331
+    },
+    {
+      "query": "type:doc",
+      "count": 54717,
+      "search_once_ms": 7.825
+    },
+    {
+      "query": "type:image",
+      "count": 304017,
+      "search_once_ms": 11.634
+    },
+    {
+      "query": "type:video",
+      "count": 51506,
+      "search_once_ms": 7.138
+    },
+    {
+      "query": "size:>100MB",
+      "count": 485,
+      "search_once_ms": 6.139
+    },
+    {
+      "query": "dm:2025-01-01..2025-12-31",
+      "count": 119200,
+      "search_once_ms": 10.335
+    },
+    {
+      "query": "in:\"C:\\Windows\\System32\"",
+      "count": 25087,
+      "search_once_ms": 15.787
+    },
+    {
+      "query": "ext:pdf",
+      "count": 2460,
+      "search_once_ms": 6.286
+    }
+  ],
+  "tests": {
+    "passed": 146,
+    "failed": 0,
+    "ignored": 13
+  },
+  "watcher": {
+    "storm_median_s": 0.06
+  },
+  "idle_mib": {
+    "initial": 134.406,
+    "before_hide": 159.832,
+    "hidden": 159.832,
+    "after_125s": 134.398,
+    "reopened": 135.242
+  },
+  "local_assets": [
+    {
+      "file": "Hyperfinder-Setup.exe",
+      "bytes": 3510624,
+      "sha256": "4b7f155915ff12f4e6b283389618c80ce99b073e32b3b613d5dc363c217040cf"
+    },
+    {
+      "file": "Hyperfinder.exe",
+      "bytes": 5123584,
+      "sha256": "d971acfe65aabe62f9738db1445ef57febf06b317d0886f5bf223969af4f014b"
+    },
+    {
+      "file": "Hyperfinder-0.6.0-Windows-x64.zip",
+      "bytes": 2105159,
+      "sha256": "b2596f2003080f4bf53ea2395c3c4567364f4f81e0635587fcbab6a56a9ee67a"
+    }
+  ]
+}

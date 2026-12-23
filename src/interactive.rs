@@ -13,6 +13,9 @@ impl<'a> SearchStop<'a> {
         self.0
             .is_some_and(|(latest, expected)| latest.load(AtomicOrdering::Relaxed) != expected)
     }
+    pub(super) fn opening(self) -> bool {
+        matches!(self.0, Some((_, 0)))
+    }
     pub(super) fn enabled(self) -> bool {
         self.0.is_some()
     }
@@ -111,6 +114,25 @@ pub struct RowOrder {
     mask: Option<Arc<RankedMask>>,
     reversed: usize,
 }
+// A saved viewport may present an exact repeat without a worker round trip.
+// No row storage is retained beyond the normal history/engine budget.
+pub(crate) struct WeakOrder {
+    ids: Weak<Vec<u32>>,
+    mask: Option<Weak<RankedMask>>,
+    reversed: usize,
+}
+impl WeakOrder {
+    pub(crate) fn get(&self) -> Option<RowOrder> {
+        Some(RowOrder {
+            ids: self.ids.upgrade()?,
+            mask: match &self.mask {
+                Some(m) => Some(m.upgrade()?),
+                None => None,
+            },
+            reversed: self.reversed,
+        })
+    }
+}
 impl From<Vec<u32>> for RowOrder {
     fn from(ids: Vec<u32>) -> Self {
         Self {
@@ -121,6 +143,14 @@ impl From<Vec<u32>> for RowOrder {
     }
 }
 impl RowOrder {
+    pub(crate) fn weak(&self) -> WeakOrder {
+        WeakOrder {
+            ids: Arc::downgrade(&self.ids),
+            mask: self.mask.as_ref().map(Arc::downgrade),
+            reversed: self.reversed,
+        }
+    }
+
     pub(super) fn sorted(order: &SortedRows, descending: bool) -> Self {
         Self {
             ids: order.ids.clone(),
@@ -279,9 +309,10 @@ impl CachedQuery {
         }
     }
 }
-// Reserve 8 MiB for previous viewports and 2 MiB for compressed lines
-// on the current page (48 x 32 KiB) and its 256 KiB scratch DIB.
-const HISTORY_BYTES: usize = 54 * 1024 * 1024;
+// 64 MiB in total. Reserve 8 MiB for previous viewports, 4 MiB for
+// the current page (48 x 32 KiB) plus the 8-line scratch DIB and 2 MiB
+// for the optional filename-only Korean row index.
+const HISTORY_BYTES: usize = 50 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct InteractiveSearch {
     engine: Weak<SearchEngine>,
@@ -327,6 +358,7 @@ impl InteractiveSearch {
         }
         if let Some(i) = self.recent.iter().position(|p| {
             p.query == query
+                && !query::calendar(query)
                 && same_predicate_options(&p.options, options)
                 && p.options.sort == options.sort
         }) {
@@ -379,6 +411,7 @@ impl InteractiveSearch {
             } else if let Some(p) = dense
                 && p.options.sort == options.sort
                 && options.mode == SearchMode::Plain
+                && !query::extended(query, options.mode)
                 && !options.match_path
                 && p.rows.len() <= (engine.index.len() / 12).min(3 * MAX_CANDIDATES)
                 && let Some(mask) = p.rows.mask.as_ref()
@@ -455,7 +488,9 @@ impl InteractiveSearch {
             known,
             membership,
         };
-        self.recent.push_back(entry);
+        if !query::calendar(query) {
+            self.recent.push_back(entry);
+        }
         while !self.recent.is_empty()
             && (self.recent.len() > 64 || self.retained_bytes() > HISTORY_BYTES)
         {
