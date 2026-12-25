@@ -290,6 +290,20 @@ fn service_snapshots_start_without_a_scan_and_refresh_while_hidden() {
         assert!(start.elapsed() < Duration::from_secs(1), "{expected}");
     };
     let empty = || until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 0);
+    // Restore only after Chrome's final rename, then type while the
+    // replacement view is being prepared. The service is deliberately stale.
+    send(window, WM_CLOSE, 0, 0);
+    let temporary = root.join("Unconfirmed 17.crdownload");
+    let download = root.join("다운로드 (1).txt");
+    std::fs::write(&temporary, b"download").unwrap();
+    std::fs::rename(&temporary, &download).unwrap();
+    send(window, WM_APP + 3, 0, 0);
+    for text in ["다", "다운", "다운로드", "다운로드 (1)"] {
+        send(query, WM_SETTEXT, 0, wide(text).as_ptr() as isize);
+    }
+    quick_row("다운로드 (1).txt");
+    std::fs::remove_file(download).unwrap();
+    empty();
     send(query, WM_SETTEXT, 0, wide("live-saved").as_ptr() as isize);
     empty();
     let direct = root.join("live-saved.txt");

@@ -76,6 +76,7 @@ const RELEASE_TIMER: usize = 6;
 const RESIDENT_TIMER: usize = 7;
 const IDLE_TIMER: usize = 8;
 const CALENDAR_TIMER: usize = 9;
+const DOWNLOAD_RETRY_TIMER: usize = 10;
 const QUERY: usize = 100;
 const REGEX: usize = 101;
 const PATH: usize = 102;
@@ -372,11 +373,14 @@ fn options_from_settings(settings: &Settings) -> SearchOptions {
     }
 }
 struct PrepareRequest {
+    downloads: Option<Arc<crate::downloads::Listing>>,
     generation: u64,
     search: SearchRequest,
     previous: Option<(Arc<SearchEngine>, RowOrder)>,
 }
 struct PreparedUpdate {
+    source: Arc<SearchEngine>,
+    downloads: Option<Arc<crate::downloads::Listing>>,
     generation: u64,
     revision: u64,
     sequence: u64,
@@ -1570,6 +1574,8 @@ struct App {
     downloads: Option<crate::downloads::DownloadFolder>,
     displayed_downloads: Option<Arc<crate::downloads::Listing>>,
     service_read_deferred: bool,
+    staged_downloads: bool,
+    deferred_empty: Option<(u64, f64, Option<ViewPosition>)>,
     resident_checkpoint: u128,
     resident_loading: bool,
     resident_installing: bool,
@@ -1767,6 +1773,8 @@ pub fn run_after_update(settings: Settings, upgraded: Option<String>) -> Result<
             downloads: None,
             displayed_downloads: None,
             service_read_deferred: false,
+            staged_downloads: false,
+            deferred_empty: None,
             resident_checkpoint: 0,
             resident_loading: false,
             resident_installing: false,
@@ -2116,6 +2124,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     }
                 }
                 RELEASE_TIMER if app.settings.check_updates_on_startup => app.check_release(false),
+                DOWNLOAD_RETRY_TIMER => {
+                    if let Some((seq, elapsed, restore)) = app.deferred_empty.take()
+                        && seq == app.sequence
+                        && app.searching
+                    {
+                        app.present_results(seq, Ok((RowOrder::default(), elapsed)), restore);
+                    }
+                }
                 RESIDENT_TIMER => {
                     app.poll_resident();
                     app.schedule_resident_poll();
@@ -2160,6 +2176,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         LOCAL_FILES_CHANGED => {
+            // A timer firing during a snapshot read or sort cannot poll.
+            // Keep the notification until the current result is published.
+            if let Some(watch) = &app.resident_watch {
+                watch.dirty.store(true, Ordering::Release);
+            }
             if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                 SetTimer(hwnd, RESIDENT_TIMER, 1, None);
             }
@@ -2619,7 +2640,15 @@ impl App {
                     while let Ok(newest) = prepare_rx.try_recv() {
                         request = newest;
                     }
-                    let search = request.search;
+                    let mut search = request.search;
+                    let source = search.engine.clone();
+                    if let Some(files) = &request.downloads {
+                        // A final rename may have overtaken the snapshot read.
+                        // Overlay it on the worker before sorting this query.
+                        let mut index = source.index().as_ref().clone();
+                        files.apply(&mut index);
+                        search.engine = Arc::new(SearchEngine::new(Arc::new(index)));
+                    }
                     let stop = SearchStop::new(&latest, search.token);
                     let mut restore = None;
                     let result = background_work(|| {
@@ -2654,6 +2683,8 @@ impl App {
                         continue;
                     }
                     tx.send(AppEvent::Prepared(Box::new(PreparedUpdate {
+                        source,
+                        downloads: request.downloads,
                         generation: request.generation,
                         revision: search.revision,
                         sequence: search.sequence,
@@ -2902,6 +2933,8 @@ impl App {
         self.enqueue_search();
     }
     unsafe fn enqueue_search(&mut self) {
+        crate::diagnostics::download_trace("query", 0);
+        self.deferred_empty = None;
         self.settings.query = control_text(self.query);
         if crate::engine::query::calendar(&self.settings.query) {
             self.calendar_day = Some(Local::now().date_naive());
@@ -2928,10 +2961,25 @@ impl App {
         self.searching = true;
         self.notice.clear();
         let options = self.search_options();
+        // With a download ready for publication, prepare the user's latest
+        // query once on the new rows. Keep the regular search path when a
+        // file operation or frozen list prevents publication.
+        if self.staged_engine.is_some()
+            && (self.staged_downloads || self.downloads_pending())
+            && !self.list_frozen
+            && !self.drag_active
+            && self.rename_target.is_none()
+            && !self.file_operation_in_progress
+            && !self.context_menu_active
+        {
+            self.prepare_update();
+            return;
+        }
         // Only reuse rows from this published generation. Calendar filters,
         // view restoration and index replacement always run on the worker.
         if self.saved_view.is_none()
             && self.staged_engine.is_none()
+            && !self.downloads_pending()
             && self.display_revision == self.revision
             && self.rows_current()
             && let Some(rows) = self
@@ -3022,6 +3070,7 @@ impl App {
         };
         self.prepared_update = None;
         let _ = self.prepare_tx.send(PrepareRequest {
+            downloads: self.pending_downloads(),
             generation: self.generation,
             previous: self
                 .engine
@@ -3060,6 +3109,16 @@ impl App {
         {
             return;
         }
+        // Retry only once if a download landed during the sort. Continuous
+        // writes must not prevent publication of a valid view.
+        if self.searching
+            && prepared.downloads.is_none()
+            && prepared.result.as_ref().is_ok_and(|r| r.0.is_empty())
+            && self.downloads_pending()
+        {
+            self.prepare_update();
+            return;
+        }
         let current_view = self.capture_view();
         if !match (&prepared.view, &current_view) {
             (Some(old), Some(current)) => old.same_selection(current),
@@ -3093,10 +3152,16 @@ impl App {
             }
         };
         SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+        crate::diagnostics::download_trace("publish", rows.len());
+        if let Some(downloads) = prepared.downloads {
+            self.displayed_downloads = Some(downloads);
+        }
         let old_engine = self.engine.replace(prepared.engine);
         let old_rows = std::mem::replace(&mut self.rows, rows);
         self.accessibility_epoch += 1;
         self.staged_engine = None;
+        self.staged_downloads = false;
+        self.deferred_empty = None;
         self.revision += 1;
         self.rows_revision = self.revision;
         self.sequence += 1;
@@ -3245,6 +3310,12 @@ impl App {
                             Ok(view) => {
                                 self.resident_checkpoint = checkpoint;
                                 self.resident_delta_stamp = delta_stamp;
+                                self.staged_downloads = self.engine.is_some()
+                                    && downloads.as_ref().is_some_and(|new| {
+                                        self.displayed_downloads
+                                            .as_ref()
+                                            .is_none_or(|old| !Arc::ptr_eq(old, new))
+                                    });
                                 self.displayed_downloads = downloads;
                                 self.live_revision = view.live_revision;
                                 self.resident_base = Some(view.service);
@@ -3278,7 +3349,20 @@ impl App {
                     result,
                     restore,
                 } if sequence == self.sequence && revision == self.revision => {
-                    self.present_results(sequence, result, restore);
+                    // A completed download can race a negative result from the
+                    // old engine. Give the in-flight view one bounded chance to
+                    // answer, without blocking input or waiting for the service.
+                    if let Ok((rows, elapsed)) = &result
+                        && rows.is_empty()
+                        && !self.list_frozen
+                        && (self.staged_downloads || self.downloads_pending())
+                        && SetTimer(self.hwnd, DOWNLOAD_RETRY_TIMER, 120, None) != 0
+                    {
+                        self.deferred_empty = Some((sequence, *elapsed, restore));
+                        self.poll_resident();
+                    } else {
+                        self.present_results(sequence, result, restore);
+                    }
                 }
                 AppEvent::Updated {
                     generation,
@@ -3330,7 +3414,7 @@ impl App {
                         && self
                             .staged_engine
                             .as_ref()
-                            .is_some_and(|engine| Arc::ptr_eq(engine, &prepared.engine)) =>
+                            .is_some_and(|engine| Arc::ptr_eq(engine, &prepared.source)) =>
                 {
                     self.prepared_update = Some(prepared);
                     self.publish_update();
@@ -3657,6 +3741,7 @@ impl App {
             SendMessageW(self.list, WM_SETREDRAW, 0, 0);
         }
         let old_count = self.rows.len();
+        crate::diagnostics::download_trace("search", result.as_ref().map_or(0, |r| r.0.len()));
         match result {
             Ok((rows, elapsed)) => {
                 self.rows = rows;
@@ -3990,6 +4075,16 @@ impl App {
         };
         SetTimer(self.hwnd, RESIDENT_TIMER, interval, None);
     }
+    fn pending_downloads(&self) -> Option<Arc<crate::downloads::Listing>> {
+        let new = self.downloads.as_ref()?.latest()?;
+        self.displayed_downloads
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &new))
+            .then_some(new)
+    }
+    fn downloads_pending(&self) -> bool {
+        self.pending_downloads().is_some()
+    }
     fn can_read_resident(&self) -> bool {
         !self.indexing
             && !self.updating
@@ -4058,6 +4153,7 @@ impl App {
         if !folder_changed && !service_changed {
             return;
         }
+        crate::diagnostics::download_trace("read", folder_changed as usize);
         self.resident_loading = true;
         let generation = self.generation;
         let events = self.events.clone();
@@ -4104,13 +4200,14 @@ impl App {
                     // Never feed speculative folder changes back to the service
                     // reader. Its cumulative delta must start from clean rows.
                     let mut index = service.as_ref().clone();
+                    if let Some(files) = &downloads {
+                        files.apply(&mut index);
+                    }
+                    // Resolve the newest path notifications last, against disk.
                     let live_revision = match recent {
                         Some(recent) => recent.apply(&mut index, checkpoint, delta_stamp)?,
                         None => 0,
                     };
-                    if let Some(files) = &downloads {
-                        files.apply(&mut index);
-                    }
                     Ok(ResidentView {
                         service,
                         live_revision,
@@ -5401,7 +5498,7 @@ impl App {
         self.remember_geometry();
         DestroyWindow(self.hwnd);
     }
-    unsafe fn show(&self) {
+    unsafe fn show(&mut self) {
         KillTimer(self.hwnd, IDLE_TIMER);
         ShowWindow(
             self.hwnd,
@@ -5414,7 +5511,8 @@ impl App {
         SetForegroundWindow(self.hwnd);
         SetFocus(self.query);
         if self.resident_active {
-            SetTimer(self.hwnd, RESIDENT_TIMER, 1, None);
+            self.poll_resident();
+            self.schedule_resident_poll();
         }
         if !self.pending.is_empty() {
             SetTimer(self.hwnd, CHANGE_TIMER, 1, None);
