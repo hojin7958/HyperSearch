@@ -17,6 +17,16 @@ pub(super) unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
     FillRect(dc, rect, brush);
 }
 
+pub(super) unsafe fn rounded(dc: HDC, r: RECT, surface: COLORREF, edge: COLORREF, diameter: i32) {
+    let saved = SaveDC(dc);
+    fill(dc, &r, BG);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, surface);
+    SetDCPenColor(dc, edge);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, diameter, diameter);
+    RestoreDC(dc, saved);
+}
 unsafe fn line(dc: HDC, x1: i32, y1: i32, x2: i32, y2: i32) {
     MoveToEx(dc, x1, y1, null_mut());
     LineTo(dc, x2, y2);
@@ -146,21 +156,8 @@ impl App {
         } else {
             EDGE
         };
-        fill(dc, &r, INPUT_BG);
-        let brush = GetStockObject(DC_BRUSH) as HBRUSH;
-        SetDCBrushColor(dc, accent);
-        FrameRect(dc, &r, brush);
-        if active {
-            fill(
-                dc,
-                &RECT {
-                    top: r.bottom - self.px(2),
-                    ..r
-                },
-                accent,
-            );
-        }
-        let x = r.left + self.px(12);
+        rounded(dc, r, INPUT_BG, accent, self.px(12));
+        let x = r.left + self.px(15);
         let y = (r.top + r.bottom) / 2 - self.px(1);
         let radius = self.px(5);
         let pen = CreatePen(PS_SOLID, self.px(1), if active { accent } else { MUTED });
@@ -224,7 +221,7 @@ impl App {
                 let background = if draw.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0 {
                     HOVER
                 } else {
-                    INPUT_BG
+                    0x00322722
                 };
                 fill(dc, &r, background);
                 fill(

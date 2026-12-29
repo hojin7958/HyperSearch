@@ -23,20 +23,20 @@ impl Layout {
         GetClientRect(app.hwnd, &mut r);
         let dpi = app.dpi as f32 / 96.;
         let s = |x: i32| (x as f32 * dpi).round() as i32;
-        let pad = s(8);
-        let gap = s(6);
+        let pad = s(14);
+        let gap = s(9);
         let (widths, text_height) = app.toolbar_metrics();
-        let full_tools = widths[..7].iter().sum::<i32>() + gap * 7;
+        let full_tools = widths[3..7].iter().sum::<i32>() + gap * 4;
         let compact = r.right < full_tools + pad * 2 + s(300);
         let tools = if compact {
-            widths[..4].iter().sum::<i32>() + widths[6] + widths[7] + gap * 6
+            widths[3] + widths[6] + widths[7] + gap * 3
         } else {
             full_tools
         };
         let minimum = tools + pad * 2 + s(196);
         let width = r.right.max(minimum);
         let query_height = (text_height + s(2)).max(s(14));
-        let frame_height = s(32).max(query_height + s(10));
+        let frame_height = s(38).max(query_height + s(10));
         let query_width = width - pad * 2 - tools;
         let list_width = width - pad * 2;
         let mut items = Vec::with_capacity(13);
@@ -55,15 +55,15 @@ impl Layout {
         add(QUERY_FRAME, pad, pad, query_width, frame_height, false);
         add(
             QUERY,
-            pad + s(26),
+            pad + s(32),
             pad + (frame_height - query_height) / 2,
-            (query_width - s(50)).max(1),
+            (query_width - s(60)).max(1),
             query_height,
             false,
         );
         add(
             CLEAR_QUERY,
-            pad + query_width - s(24),
+            pad + query_width - s(27),
             pad + s(3),
             s(22),
             frame_height - s(6),
@@ -71,7 +71,21 @@ impl Layout {
         );
         let mut x = pad + query_width + gap;
         let controls = [REGEX, PATH, CASE, KIND, REFRESH, FAST, SETTINGS, INDEX_MENU];
-        for i in [0, 1, 2, 3, 4, 5, 7, 6] {
+        let filter_top = pad + frame_height + s(5);
+        let filter_height = text_height.max(s(18)) + s(8);
+        let mut left = pad;
+        for i in 0..3 {
+            add(
+                controls[i],
+                left,
+                filter_top,
+                widths[i],
+                filter_height,
+                false,
+            );
+            left += widths[i] + s(18);
+        }
+        for i in [3, 4, 5, 7, 6] {
             let hidden = match controls[i] {
                 REFRESH | FAST => compact,
                 INDEX_MENU => !compact,
@@ -93,8 +107,8 @@ impl Layout {
                 x += widths[i] + gap
             }
         }
-        let top = pad + frame_height + s(8);
-        let status_height = s(32).max(text_height + s(10));
+        let top = filter_top + filter_height + s(6);
+        let status_height = s(36).max(text_height + s(10));
         add(
             RESULTS,
             pad,

@@ -105,15 +105,15 @@ const AUTO_RELEASE: usize = 224;
 const RELEASE_STATUS: usize = 225;
 const INSTALL_INDEXER: usize = 231;
 // GDI colors are BGR. Names and the active sort stand out from file metadata.
-const BG: u32 = 0x00201c19;
-const INPUT_BG: u32 = 0x002e2823;
+const BG: u32 = 0x001f1916;
+const INPUT_BG: u32 = 0x001e1713;
 const FG: u32 = 0x00f8f4ef;
-const MUTED: u32 = 0x00cbbeb2;
-const ACCENT: u32 = 0x00ffbf76;
-const EDGE: u32 = 0x004f443c;
-const STRIPE: u32 = 0x0028211c;
-const SELECTION: u32 = 0x0076502b;
-const HOVER: u32 = 0x0044382d;
+const MUTED: u32 = 0x00c7b7ad;
+const ACCENT: u32 = 0x00ffb58b;
+const EDGE: u32 = 0x004f423a;
+const STRIPE: u32 = 0x00241d19;
+const SELECTION: u32 = 0x005a3b25;
+const HOVER: u32 = 0x004a3c31;
 const ERROR_TEXT: u32 = 0x009fa1ff;
 const COLUMNS: [&str; 5] = ["이름", "폴더 경로", "크기", "생성일", "수정일"];
 const SS_OWNERDRAW: u32 = 0x0d;
@@ -614,8 +614,8 @@ impl CellTextLayout {
         if self.highlights.is_empty() {
             return;
         }
-        SetBkColor(dc, 0x005bd4ff);
-        SetTextColor(dc, 0x00201c19);
+        SetBkColor(dc, 0x00294959);
+        SetTextColor(dc, 0x009ae1ff);
         for span in &self.highlights {
             let highlight = RECT {
                 left: label.left + span.start,
@@ -2074,12 +2074,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
         WM_MEASUREITEM if w == RESULTS => {
             let measure = &mut *(l as *mut MEASUREITEMSTRUCT);
-            measure.itemHeight = app.text_height as u32 + 6 * app.dpi / 96;
+            measure.itemHeight = app.text_height as u32 + 13 * app.dpi / 96;
             1
         }
         WM_MEASUREITEM if w == KIND => {
             let measure = &mut *(l as *mut MEASUREITEMSTRUCT);
-            measure.itemHeight = (app.settings.font_size * app.dpi as f32 / 72.0).ceil() as u32 + 8;
+            measure.itemHeight =
+                (app.settings.font_size * app.dpi as f32 / 72.0).ceil() as u32 + 16 * app.dpi / 96;
             1
         }
         WM_TIMER => {
@@ -2545,10 +2546,10 @@ impl App {
             ("정규식", 20),
             ("전체 경로", 20),
             ("대소문자", 20),
-            ("파일 + 폴더", 35),
-            ("새로고침", 18),
-            ("전체 재색인", 18),
-            ("설정", 18),
+            ("파일 + 폴더", 44),
+            ("새로고침", 26),
+            ("전체 재색인", 26),
+            ("설정", 26),
             ("인덱스", 30),
         ]
         .map(|(label, extra)| {
@@ -2569,7 +2570,7 @@ impl App {
         }
         let (widths, _) = self.toolbar_metrics();
         let mut rect = RECT {
-            right: widths[..4].iter().sum::<i32>() + widths[6] + widths[7] + s(16 + 6 * 6 + 196),
+            right: (widths[3] + widths[6] + widths[7] + s(28 + 9 * 3 + 196)).max(s(600)),
             ..zeroed()
         };
         AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, dpi);
@@ -4729,6 +4730,16 @@ impl App {
             ..bounds
         };
         search_chrome::fill(dc, &stripe, background);
+        if selected {
+            search_chrome::fill(
+                dc,
+                &RECT {
+                    right: stripe.left + self.px(3),
+                    ..stripe
+                },
+                ACCENT,
+            );
+        }
         SelectObject(dc, self.font);
         SetBkMode(dc, TRANSPARENT as i32);
         let pad = (7 * self.dpi / 96) as i32;
@@ -5680,9 +5691,15 @@ impl App {
         } else if hot {
             HOVER
         } else {
-            INPUT_BG
+            0x00382e28
         };
-        search_chrome::fill(draw.hDC, &draw.rcItem, surface);
+        search_chrome::rounded(
+            draw.hDC,
+            draw.rcItem,
+            surface,
+            if hot { ACCENT } else { EDGE },
+            self.px(10),
+        );
         SetTextColor(draw.hDC, if disabled { MUTED } else { FG });
         SetBkMode(draw.hDC, TRANSPARENT as i32);
         let control_font = SendMessageW(draw.hwndItem, WM_GETFONT, 0, 0) as HFONT;

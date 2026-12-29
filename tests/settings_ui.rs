@@ -193,18 +193,27 @@ fn settings_save_exclusions_filter_cached_rows_and_preserve_cancelled_removal() 
                     assert!(columns[0] >= 200 * dpi / 96 && columns[1] >= 240 * dpi / 96);
                     assert!(columns[3] >= 130 * dpi / 96 && columns[3] == columns[4]);
                 }
+                let mut edit = RECT::default();
+                GetWindowRect(GetDlgItem(main, 100), &mut edit);
+                assert!(edit.right - edit.left >= 145 * dpi / 96);
+                let mut table = RECT::default();
+                GetWindowRect(list, &mut table);
+                let mut first_bottom = i32::MIN;
                 let mut prev = RECT::default();
-                for id in [100, 101, 102, 103, 104, 105, 107, 109, 106] {
+                for id in [207, 104, 105, 107, 109, 106, 101, 102, 103] {
                     let hwnd = GetDlgItem(main, id);
                     if IsWindowVisible(hwnd) == 0 {
                         continue;
                     }
                     let mut rect = RECT::default();
                     GetWindowRect(hwnd, &mut rect);
-                    if id == 100 {
-                        assert!(rect.right - rect.left >= 145 * dpi / 96);
+                    if (101..=103).contains(&id) {
+                        assert!(rect.top >= first_bottom && rect.bottom <= table.top);
                     } else {
-                        assert!(rect.left >= prev.right, "overlap at {dpi}%, id={id}");
+                        first_bottom = first_bottom.max(rect.bottom);
+                    }
+                    if !matches!(id, 207 | 101) {
+                        assert!(rect.left >= prev.right, "overlap at {dpi} dpi, id={id}");
                     }
                     prev = rect;
                 }

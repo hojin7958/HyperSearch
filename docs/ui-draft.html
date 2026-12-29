@@ -1,0 +1,21 @@
+<!doctype html><meta charset=utf-8><title>Hyperfinder 디자인 시안</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#16191f;color:#edf0f6;font:13px "Segoe UI","Malgun Gothic";min-width:990px}
+header,section,footer,aside,main{display:flex;align-items:center;gap:10px}header{height:40px;padding:0 17px;background:#1d2129;font-weight:600}span{margin-left:auto}header span{word-spacing:31px;font-weight:400}
+section{padding:14px 18px 10px;background:#1d2129}main{height:40px;background:#13171e;border:1px solid #729eff;border-radius:7px;flex:1;padding:0 13px;font-size:16px}main span{color:#aeb8c7}button{font:inherit;border:1px solid #3a424f;border-radius:6px;background:#282e38;color:#e2e7ef;padding:8px 13px}
+aside{padding:0 19px 13px;background:#1d2129;color:#c2cad7;gap:21px;font-size:12px}label:before{content:"";display:inline-block;border:1px solid #758193;border-radius:3px;width:11px;height:11px;vertical-align:-2px;margin-right:7px}
+article{display:grid;grid-template-columns:29% 1fr 10% 15% 15%;align-items:center;height:32px;padding:0 18px;color:#adb7c7;font-variant-numeric:tabular-nums}article:first-child{background:#222732;height:33px;font-size:12px;color:#c3ccda}article:nth-child(2){background:#253b5a;box-shadow:inset 3px 0 #79abff;color:#d3e2f7}article:nth-child(n+3):nth-child(odd){background:#191d24}b{font-weight:400;color:#eff2f8}em{font-style:normal;text-align:right;padding-right:27px}i{display:inline-block;width:15px;line-height:17px;text-align:center;margin-right:11px;color:white;border-radius:3px;font:bold 11px/17px Segoe UI}mark{color:#ffe19a;background:#594829;border-radius:3px}
+footer{height:36px;background:#1e232c;border-top:1px solid #303641;padding:0 18px;color:#aeb9ca;font-size:12px}footer:before{content:"";width:7px;height:7px;background:#62d6aa;border-radius:50%}strong{color:#95bcff;font-weight:500}img{width:19px}
+</style>
+<header><img src="../assets/quickfind.png">Hyperfinder<span>─ □ ✕</span></header>
+<section><main><svg width="19" height="19" stroke="#8bb5ff" stroke-width="2" fill="none"><circle cx="8" cy="8" r="6"/><path d="M12 12L18 18"/></svg>보고서<span>×</span></main><button>파일 + 폴더　⌄</button><button>↻　새로고침</button><button>전체 재색인</button><button>⚙　설정</button></section>
+<aside><label>정규식</label><label>전체 경로</label><label>대소문자</label><span>검색 결과 14개　 <strong>&lt; 1 ms</strong></span></aside>
+<div><article>이름<small style="font:inherit">폴더 경로</small><em>크기</em> <div>생성일</div><strong>수정일　↓</strong></article></div>
+<script>
+let names=['12월 실적 보고서.xlsx','연간 보고서 최종본.pdf','보고서 모음','시장 조사 보고서.pptx','2026 운영 보고서 검토용.docx','보고서 작성 가이드.hwp','해외 지사 실적 보고서.xlsx','분기별 보고서 초안.pdf','경영 보고서 수정본.pptx','주간 보고서 마케팅팀.xlsx','11월 실적 보고서.xlsx','팀별 업무 보고서','2025년 결산 보고서.pdf','월간 보고서_2026.10.docx']
+names.forEach((n,j)=>{
+let k=['xlsx','pdf','pptx','docx','hwp'].indexOf(n.split('.').pop()),p=['프로젝트/2026년 4분기','업무/영업팀/월간 실적','자료/공유 문서','프로젝트/고객지원/리서치','업무/운영팀','백업/공유 문서/2025'][j%6]
+document.querySelector('div').insertAdjacentHTML('beforeend','<article><b>'+(k<0?'<i style="background:#e9b956;height:12px;position:relative;top:1px"></i>':'<i style="background:'+['#228459','#d65353','#c96438','#396ec8','#1985aa'][k]+'">'+'XPPWH'[k]+'</i>')+n.replace('보고서','<mark>보고서</mark>')+'</b><div>D:/'+p+'</div><em>'+(k<0?'—':(j+1)*1.5+' MB')+'</em><div>2026-11-'+(27-j)+' 14:06</div><div>2026-12-'+(21-j+'').padStart(2,'0')+' '+['16:32','14:09','09:41'][j%3]+'</div></article>')
+})
+</script>
+<footer>인덱스 최신 상태<span>선택 1개　　 Space　미리보기　　　 Ctrl+Shift+C　경로 복사</span></footer>
