@@ -103,8 +103,27 @@ fn tokens(s: &str, mode: SearchMode) -> Vec<Term> {
     }
     out
 }
+fn folder_path(s: &str, mode: SearchMode) -> Option<&str> {
+    if mode != SearchMode::Plain {
+        return None;
+    }
+    let s = s.trim();
+    let path = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s);
+    (std::path::Path::new(path).is_absolute()
+        && !path.contains(['"', '*', '?'])
+        && !path.get(2..).is_some_and(|rest| rest.contains(':')))
+    .then_some(path)
+}
+
 /// Reuse hits only if the new predicate implies every old constraint.
 pub(super) fn narrows(old: &str, new: &str, mode: SearchMode) -> bool {
+    // A longer path may refer to a different parent with entirely new rows.
+    if folder_path(old, mode).is_some() || folder_path(new, mode).is_some() {
+        return false;
+    }
     if !extended(old, mode) {
         // A simple wildcard without * or ? is a whole-name match. A term in a
         // compound expression is a substring and can expand its result set.
@@ -175,7 +194,32 @@ enum Filter {
     Ext(Matcher),
     Size(u64, u64),
     Modified(i64, i64),
-    Folder(String),
+    Folder(FolderScope),
+}
+#[derive(Clone)]
+struct FolderScope {
+    path: String,
+    recursive: bool,
+}
+impl FolderScope {
+    fn new(path: &str, recursive: bool) -> Self {
+        Self {
+            path: format!(
+                "{}\\",
+                path.replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_lowercase()
+            ),
+            recursive,
+        }
+    }
+    fn matches(&self, parent: &str) -> bool {
+        if self.recursive {
+            parent.starts_with(&self.path)
+        } else {
+            parent == self.path
+        }
+    }
 }
 fn bytes(value: &str) -> Option<u64> {
     let i = value
@@ -273,10 +317,7 @@ fn filter(op: &str, val: &str) -> Result<Filter, String> {
             if !std::path::Path::new(val).is_absolute() {
                 return Err(error("폴더의 전체 경로를 입력하세요.", r#""C:\업무 자료""#));
             }
-            Ok(Filter::Folder(format!(
-                "{}\\",
-                val.replace('/', "\\").trim_end_matches('\\').to_lowercase()
-            )))
+            Ok(Filter::Folder(FolderScope::new(val, true)))
         }
         "ext" | "type" => {
             let names = if op == "type" {
@@ -432,7 +473,7 @@ impl Expression {
             .filters
             .iter()
             .filter_map(|(neg, f)| match f {
-                Filter::Folder(dir) => Some((*neg, dir.as_str())),
+                Filter::Folder(dir) => Some((*neg, dir)),
                 _ => None,
             })
             .collect();
@@ -451,10 +492,7 @@ impl Expression {
                         if !stop.stopped() {
                             for parent in word * 64..len.min(word * 64 + 64) {
                                 let path = scratch.normalized_parent(index, parent as u32);
-                                if scopes
-                                    .iter()
-                                    .all(|(neg, dir)| path.starts_with(dir) != *neg)
-                                {
+                                if scopes.iter().all(|(neg, dir)| dir.matches(path) != *neg) {
                                     mask |= 1 << (parent % 64);
                                 }
                             }
@@ -492,7 +530,7 @@ impl Expression {
                 }
                 Filter::Modified(lo, hi) => e.modified.is_some_and(|v| (*lo..*hi).contains(&v)),
                 Filter::Folder(_) if folders.is_some() => continue,
-                Filter::Folder(dir) => scratch.normalized_parent(index, e.parent).starts_with(dir),
+                Filter::Folder(dir) => dir.matches(scratch.normalized_parent(index, e.parent)),
             };
             if hit == *neg {
                 return false;
@@ -510,6 +548,21 @@ impl Expression {
         })
     }
 }
+pub(super) fn search_expression(
+    s: &str,
+    options: &SearchOptions,
+) -> Result<Option<Arc<Expression>>, String> {
+    if !options.match_path
+        && let Some(path) = folder_path(s, options.mode)
+    {
+        let mut expr = Expression::new("", options.mode, options.case_sensitive)?;
+        expr.filters
+            .push((false, Filter::Folder(FolderScope::new(path, false))));
+        return Ok(Some(Arc::new(expr)));
+    }
+    expression(s, options.mode, options.case_sensitive)
+}
+
 // The last expression can serve the search worker, refreshed index and paint
 // without keeping any of their index snapshots alive.
 pub(crate) fn expression(

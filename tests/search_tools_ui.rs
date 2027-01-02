@@ -319,6 +319,8 @@ fn search_help_favourites_preview_and_escape_are_isolated() {
     close_panel();
     set(edit, "size:broken");
     until(|| has_rows(0) && text(status).contains("예)"));
+    set(edit, f.0.join("파일").to_str().unwrap());
+    until(|| has_rows(4));
     let q = "ㅂㄱㅅ 2026 -임시";
     set(edit, q);
     until(|| has_rows(1));

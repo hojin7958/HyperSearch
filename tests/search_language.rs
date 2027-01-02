@@ -57,6 +57,23 @@ fn ids(engine: &SearchEngine, s: &str, o: &SearchOptions) -> Vec<u32> {
     r
 }
 #[test]
+fn pasted_folder_lists_immediate_children_even_after_an_empty_prefix() {
+    let e = engine();
+    let o = SearchOptions::default();
+    let mut session = SearchSession::default();
+    for (q, expected) in [
+        (r"C:\업무 자", vec![]),
+        (r"C:\업무 자료", vec![0, 3, 4, 5, 9]),
+        (r"C:\업무 자료\월간", vec![1, 6, 7]),
+        (r#""c:/업무 자료/월간/""#, vec![1, 6, 7]),
+        (r"C:\업무 자료2\", vec![2, 8]),
+    ] {
+        let mut rows = session.search(&e, q, &o).unwrap().rows;
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "{q}");
+    }
+}
+#[test]
 fn words_phrases_initials_filters_and_paths() {
     let e = engine();
     let o = SearchOptions::default();

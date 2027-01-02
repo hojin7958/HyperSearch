@@ -390,7 +390,7 @@ impl SearchEngine {
     ) -> Result<SearchOutput, String> {
         stop.check()?;
         let started = Instant::now();
-        let expr = query::expression(query, options.mode, options.case_sensitive)?;
+        let expr = query::search_expression(query, options)?;
         let (base, patches) = self.index.entries.compact_base();
         let korean = !options.match_path
             && options.mode != SearchMode::Regex
